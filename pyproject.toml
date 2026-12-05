@@ -23,3 +23,6 @@ include = ["app", "app.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.setuptools.package-data]
+"app.db" = ["schema.sql"]

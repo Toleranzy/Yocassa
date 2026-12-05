@@ -1,30 +1,17 @@
 # Текущий checkpoint
 
-Task: T01
-Branch: task/T01-bootstrap
+Task: T02
+Branch: task/T02-sqlite
 Owner: Codex
-Status: REVIEW
-Base: 45fea8115a3c1f200842f6c9c53693d685a4c63f
+Status: IN_PROGRESS
+Base: 9c89b5c379aee69d6ad23daa916a0d1ca86680de
 Updated UTC: 2026-12-05
 
 ## Done
-- Python-пакет, проверка конфигурации, .env.example, .gitignore и README.
-- CI без секретов с матрицей Python 3.11 и 3.12.
-- Контракты DTO, изоляции, каталога, заказов, платежей, транзакций и сверки в docs/CONTRACTS.md.
+- Подготовлены DTO и схема SQLite с составными ключами, ограничениями и индексами.
 
 ## Remaining / acceptance
-- Ревью изменений и приёмка в main. DONE в очереди вступает в силу после merge.
-
-## Decisions / contracts
-- Конфигурация читается из окружения и необязательного .env. Точка входа проверяет её без внешних сервисов и файловых изменений.
-
-## Verification
-- На Python 3.11.18 и 3.12.14 прошли установка .[test], pip check, python -m app.main и pytest (по 4 теста).
-- git check-ignore подтвердил исключение .env, .env.local, SQLite и WAL. .env.example включён в коммит.
-- Проверены только каркас и конфигурация T01.
-
-## Blockers / unknowns
-- Права GitHub-интеграции на открытие PR в Toleranzy/Yocassa требуют проверки.
+- Реализовать Scoped UnitOfWork, инициализацию и проверки изоляции, rollback и конфликтов.
 
 ## Next step
-- Принять T01 в main. После принятия начинается T02: схема SQLite, транзакции и тесты изоляции бизнесов.
+- Реализовать репозиторий и проверить схему на двух бизнесах.
