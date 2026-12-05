@@ -24,6 +24,8 @@ class BeneficiaryPayment:
     due_minor: int
     paid_minor: int
     has_invoice: bool
+    refunded_minor: int
+    refund_pending: bool
 
 
 class PaymentStore:
@@ -177,20 +179,37 @@ class PaymentStore:
     async def beneficiary_totals(self, order_id: UUID) -> tuple[BeneficiaryPayment, ...]:
         rows = await self._connection.execute_fetchall(
             """
+            WITH allocation_refunds AS (
+                SELECT splits.payment_id, splits.allocation_id,
+                    sum(CASE WHEN refunds.status = 'succeeded' THEN splits.amount_minor ELSE 0 END) AS refunded_minor,
+                    max(CASE WHEN refunds.status IN ('submitting', 'pending') THEN 1 ELSE 0 END) AS refund_pending
+                FROM refund_splits AS splits JOIN refunds
+                  ON refunds.business_id = splits.business_id AND refunds.id = splits.refund_id
+                WHERE splits.business_id = :business_id AND refunds.order_id = :order_id
+                GROUP BY splits.payment_id, splits.allocation_id
+            )
             SELECT allocations.beneficiary_id, sum(allocations.amount_minor) AS due_minor,
-                sum(CASE WHEN payments.status = 'succeeded' THEN allocations.amount_minor ELSE 0 END) AS paid_minor,
-                max(CASE WHEN payments.status = 'pending' THEN 1 ELSE 0 END) AS has_invoice
+                sum(CASE WHEN payments.status IN ('succeeded', 'partially_refunded', 'refunded')
+                    THEN allocations.amount_minor ELSE 0 END) AS paid_minor,
+                max(CASE WHEN payments.status = 'pending' THEN 1 ELSE 0 END) AS has_invoice,
+                sum(coalesce(allocation_refunds.refunded_minor, 0)) AS refunded_minor,
+                max(coalesce(allocation_refunds.refund_pending, 0)) AS refund_pending
             FROM allocations
             LEFT JOIN payment_allocations AS reservations
               ON reservations.business_id = allocations.business_id AND reservations.order_id = allocations.order_id
              AND reservations.allocation_id = allocations.id AND reservations.released_at IS NULL
             LEFT JOIN payments ON payments.business_id = reservations.business_id AND payments.id = reservations.payment_id
-            WHERE allocations.business_id = ? AND allocations.order_id = ?
+            LEFT JOIN allocation_refunds ON allocation_refunds.payment_id = reservations.payment_id
+                                        AND allocation_refunds.allocation_id = reservations.allocation_id
+            WHERE allocations.business_id = :business_id AND allocations.order_id = :order_id
             GROUP BY allocations.beneficiary_id ORDER BY allocations.beneficiary_id
             """,
-            (self._business, str(order_id)),
+            {"business_id": self._business, "order_id": str(order_id)},
         )
         return tuple(
-            BeneficiaryPayment(row["beneficiary_id"], row["due_minor"], row["paid_minor"], bool(row["has_invoice"]))
+            BeneficiaryPayment(
+                row["beneficiary_id"], row["due_minor"], row["paid_minor"], bool(row["has_invoice"]),
+                row["refunded_minor"], bool(row["refund_pending"]),
+            )
             for row in rows
         )

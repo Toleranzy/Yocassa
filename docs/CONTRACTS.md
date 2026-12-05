@@ -78,7 +78,7 @@ async def get_order_events(order_id: UUID) -> tuple[OrderEvent, ...]: ...
 
 `OrderEvent(order_id: UUID, business_id: UUID, actor_id: int, chat_id: int, source: Literal["telegram", "system"], event_type: str, payload: dict[str, JsonValue], occurred_at: datetime)`. Для системных событий используется actor_id бота. `JsonValue` — JSON-совместимое значение. `Role`: `owner`, `manager`, `participant`.
 
-Репозиторий принимает путь к файлу SQLite 3.38 или новее с поддержкой JSON. `initialize()` создаёт родительский каталог и атомарно применяет миграции до версии 4. Миграция с версии 1 добавляет единицы измерения и таблицу предпросмотров, сохраняя товары. Версия 3 добавляет журнал Telegram updates, версия 4 — черновики настройки и платёжные параметры бизнеса. Неизвестная версия требует явной миграции. Режим `write=False` открывает транзакцию только для чтения.
+Репозиторий принимает путь к файлу SQLite 3.38 или новее с поддержкой JSON. `initialize()` атомарно применяет миграции до версии 5. Миграции сохраняют текущий каталог, журнал Telegram updates и настройки бизнеса. Версия 5 добавляет инициатора возврата, журнал напоминаний и связь исправленного заказа с предыдущей версией. Неизвестная версия требует явной миграции. Режим `write=False` открывает транзакцию только для чтения.
 
 SQLite FK включены на каждом соединении. Составные ключи связывают дочерние сущности с родителями внутри одного бизнеса и заказа. Репозиторий получает уже проверенный `business_id` от сервиса. `get_role` учитывает отключение членства, `get_active_order` учитывает отключение чата. История остаётся доступна через scoped-выборку после проверки прав в сервисе. `insert_order` принимает Telegram ID активного создателя и требует версию 1 и активную привязку чата.
 
@@ -114,10 +114,11 @@ async def issue_invoice(ctx: TenantContext, order_id: UUID, allocation_ids: tupl
                         *, expected_version: int, key: RequestKey) -> PaymentDTO: ...
 async def get_payment(ctx: TenantContext, payment_id: UUID) -> PaymentDTO: ...
 async def refresh_payment(ctx: TenantContext, payment_id: UUID) -> PaymentDTO: ...
-# Возвраты ниже запланированы на T09.
+# RefundService
 async def request_refund(ctx: TenantContext, payment_id: UUID, splits: tuple[RefundSplit, ...],
                          *, reason: str, key: RequestKey) -> RefundDTO: ...
 async def approve_refund(ctx: TenantContext, refund_id: UUID, *, key: RequestKey) -> RefundDTO: ...
+async def refresh_refund(ctx: TenantContext, refund_id: UUID) -> RefundDTO: ...
 
 # Адаптер уже выбран для конкретного бизнеса
 async def capabilities() -> frozenset[PaymentCapability]: ...
@@ -136,7 +137,7 @@ async def reconcile(operation: FinancialOperation,
 | `ReceiptLine` | `name: str`, `unit_price: Money`, `quantity: int` |
 | `ProviderPayment` | `provider_payment_id: str`, `merchant_reference: UUID`, `amount: Money`, `status: PaymentStatus`, `confirmation_url: str\|None`, `expires_at: datetime\|None` |
 | `CreateRefundRequest` | `merchant_reference: UUID`, `provider_payment_id: str`, `amount: Money`, `reason: str` |
-| `ProviderRefund` | `provider_refund_id: str`, `provider_payment_id: str`, `amount: Money`, `status: RefundStatus` |
+| `ProviderRefund` | `provider_refund_id: str`, `merchant_reference: UUID`, `provider_payment_id: str`, `amount: Money`, `status: RefundStatus` |
 | `PaymentDTO` | `id: UUID`, `order_id: UUID`, `payer_id: int`, `allocation_ids: tuple[UUID, ...]`, `mode: Literal["mock", "mcp"]`, `status: PaymentStatus`, `amount: Money`, `provider_payment_id: str\|None`, `confirmation_url: str\|None`, `expires_at: datetime\|None` |
 | `RefundDTO` | `id: UUID`, `payment_id: UUID`, `amount: Money`, `status: RefundStatus`, `approved_by: int\|None`, `provider_refund_id: str\|None` |
 | `RefundSplit` | `allocation_id: UUID`, `amount: Money` |
@@ -154,6 +155,12 @@ async def reconcile(operation: FinancialOperation,
 - Только плательщик получает ссылку. Менеджер или владелец видит статус счёта в его чате, включая возможность сверки. Отправка `prepared`-операции требует полномочий плательщика.
 - При подтверждённом отказе или истечении резерв освобождается. Повторное выставление создаёт новую запись с новым ключом, сохраняя исходную сумму и историю. Таймаут, несовпадение ID/суммы/валюты и сбой записи после ответа сохраняют резерв до сверки. `DefinitelyAbsent` означает, что операция уже не сможет появиться под этим ключом.
 - Переходы платежа и производные статусы заказа и участников фиксируются одной транзакцией. Повторный или запоздалый статус ожидания сохраняет уже полученный конечный результат.
+
+В T09:
+
+- `RefundService` сохраняет заявку без вызова провайдера. Участник может запросить возврат своей доли, плательщик — долей своего платежа, менеджер — долей заказа в своём чате. Подтверждение менеджера атомарно резервирует остаток по каждой оплаченной allocation и отправляет возврат на исходный provider payment ID. Успешные и незавершённые операции уменьшают доступный остаток. Повтор подтверждения возвращает сохранённое состояние. Неопределённый ответ требует сверки, окончательный отказ освобождает остаток.
+- `cancel_invoice(ctx, payment_id)` требует роль менеджера, сверяет статус и вызывает отмену только для открытого счёта. Освобождение оплачиваемых долей происходит после подтверждённой отмены или истечения. `cancel_after_correction` закрывает выставленный заказ после отмены открытых счетов и полного возврата успешных оплат. `revise_corrected` связывает новый черновик с закрытым заказом, копирует снимки его позиций и оставляет историю счетов в прежней версии.
+- `ReminderService.set_enabled` требует управленческую роль для заказа, а `run_once` разбирает до 20 неоплаченных счетов за проход. Включение, счётчик и время следующей попытки хранятся в SQLite. Провайдер сверяется перед личной отправкой плательщику. Максимум три попытки на счёт с интервалом 30 минут, включая ошибки доставки или сверки. Остановка и повторное включение счётчик не сбрасывают.
 
 ## Идемпотентность и сверка
 

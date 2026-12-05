@@ -197,6 +197,57 @@ class OrderService:
             ctx, order_id, expected_version, key, "order.cancel_unpaid", {}, cancel, manager=True,
         )
 
+    async def cancel_after_correction(
+        self, ctx: TenantContext, order_id: UUID, *, expected_version: int, key: RequestKey
+    ) -> OrderDTO:
+        async def cancel(transaction: UnitOfWork, order: OrderDTO, _role: Role) -> OrderDTO:
+            if order.status == OrderStatus.CANCELLED or not await transaction.has_order_payments(order.id):
+                raise InvalidTransition("Use the correction workflow only for an invoiced order.")
+            if await transaction.refunds.order_requires_correction(order.id):
+                raise InvalidTransition("Cancel pending invoices or finish refunds before closing this order.")
+            return replace(
+                order, status=OrderStatus.CANCELLED,
+                participants=tuple(
+                    participant if participant.status in (ParticipantStatus.REFUNDED, ParticipantStatus.PARTIALLY_REFUNDED)
+                    else replace(participant, status=ParticipantStatus.CANCELLED)
+                    for participant in order.participants
+                ),
+            )
+
+        return await self._mutate(
+            ctx, order_id, expected_version, key, "order.cancel_corrected", {}, cancel, manager=True,
+        )
+
+    async def revise_corrected(self, ctx: TenantContext, previous_id: UUID, *, key: RequestKey) -> OrderDTO:
+        operation = "order.revise_corrected"
+        request = json.dumps({"previous_order_id": str(previous_id)})
+        async with self._repository.transaction(ctx.business_id) as transaction:
+            await require_chat_member(transaction, ctx, manager=True)
+            previous = await get_chat_order(transaction, ctx, previous_id)
+            cached = await _replay(transaction, ctx, operation, key, request)
+            if cached is not None:
+                return cached
+            if previous.status != OrderStatus.CANCELLED or not await transaction.has_order_payments(previous_id):
+                raise InvalidTransition("Close the invoiced order before creating a revision.")
+            if await transaction.refunds.order_requires_correction(previous_id):
+                raise InvalidTransition("Finish payment corrections before creating a revision.")
+            items = tuple(sorted((replace(item, id=uuid4()) for item in previous.items), key=lambda item: item.id))
+            beneficiaries = {item.beneficiary_id for item in items}
+            for beneficiary in sorted(beneficiaries):
+                await transaction.get_member_display_name(beneficiary)
+            order = replace(
+                previous, id=uuid4(), version=1, items=items,
+                status=OrderStatus.COLLECTING if items else OrderStatus.DRAFT,
+                participants=tuple(
+                    replace(participant, status=ParticipantStatus.PENDING)
+                    for participant in previous.participants if participant.user_id in beneficiaries
+                ),
+            )
+            await transaction.insert_order(order, created_by=ctx.actor_id)
+            await transaction.link_revision(order.id, previous.id)
+            await _record(transaction, ctx, operation, key, request, order, None)
+            return order
+
     async def _mutate(
         self, ctx: TenantContext, order_id: UUID, expected_version: int, key: RequestKey,
         operation: str, args: dict[str, JsonValue],

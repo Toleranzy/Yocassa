@@ -3,6 +3,7 @@ import json
 import sqlite3
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
+from typing import cast
 from uuid import UUID, uuid4
 
 from app.contracts import Conflict, Forbidden, InvalidInput, InvalidTransition, NotFound, RequestKey, TenantContext
@@ -11,6 +12,7 @@ from app.db.payments import PaymentRecord
 from app.db.repository import Repository, UnitOfWork
 from app.orders.access import get_chat_order, require_chat_member
 from app.payments.base import (
+    CancellablePaymentProvider,
     CreatePaymentRequest,
     DefinitelyAbsent,
     FinancialOperation,
@@ -75,12 +77,14 @@ def _visible_payment(payment: PaymentDTO, actor_id: int) -> PaymentDTO:
     return payment if actor_id == payment.payer_id else replace(payment, confirmation_url=None)
 
 
-async def _apply_order_status(transaction: UnitOfWork, order: OrderDTO) -> None:
+async def apply_order_payment_status(transaction: UnitOfWork, order: OrderDTO) -> None:
     balances = {balance.beneficiary_id: balance for balance in await transaction.payments.beneficiary_totals(order.id)}
     paid = sum(balance.paid_minor for balance in balances.values())
     if paid > order.total.amount_minor:
         raise OutcomeUnknown("Recorded payments exceed the order's confirmed amount.")
     status = order.status
+    if order.status == OrderStatus.CANCELLED:
+        return
     if paid and paid == order.total.amount_minor:
         status = OrderStatus.PAID
     elif paid:
@@ -92,7 +96,15 @@ async def _apply_order_status(transaction: UnitOfWork, order: OrderDTO) -> None:
         if balance is None or participant.status == ParticipantStatus.CANCELLED:
             participants.append(participant)
             continue
-        if status == OrderStatus.PAID or (balance.paid_minor > 0 and balance.paid_minor == balance.due_minor):
+        if balance.refund_pending:
+            participant_status = ParticipantStatus.REFUND_PENDING
+        elif balance.refunded_minor:
+            participant_status = (
+                ParticipantStatus.REFUNDED
+                if balance.refunded_minor == balance.due_minor
+                else ParticipantStatus.PARTIALLY_REFUNDED
+            )
+        elif status == OrderStatus.PAID or (balance.paid_minor > 0 and balance.paid_minor == balance.due_minor):
             participant_status = ParticipantStatus.PAID
         elif balance.paid_minor:
             participant_status = ParticipantStatus.PARTIALLY_PAID
@@ -224,10 +236,40 @@ class PaymentService:
             raise OutcomeUnknown("The provider could not verify this invoice.") from error
         if isinstance(result, DefinitelyAbsent) and payment.status == PaymentStatus.CREATING:
             await self._reject(ctx.business_id, payment_id)
-        elif isinstance(result, Found):
+        elif isinstance(result, Found) and isinstance(result.result, ProviderPayment):
             await self._record_observation(ctx.business_id, payment_id, result.result)
         else:
             raise OutcomeUnknown("The invoice still requires reconciliation.")
+        return await self.get_payment(ctx, payment_id)
+
+    async def cancel_invoice(self, ctx: TenantContext, payment_id: UUID) -> PaymentDTO:
+        async with self._repository.transaction(ctx.business_id, write=False) as transaction:
+            await require_chat_member(transaction, ctx, manager=True)
+            record = await _read_payment(transaction, ctx, payment_id)
+        if record.payment.status == PaymentStatus.CREATING:
+            raise OutcomeUnknown("Reconcile invoice creation before cancelling.")
+        if record.payment.status in (PaymentStatus.CANCELED, PaymentStatus.EXPIRED):
+            return _visible_payment(record.payment, ctx.actor_id)
+        if record.payment.status != PaymentStatus.PENDING:
+            raise InvalidTransition("A settled invoice must use the refund workflow.")
+        self._check_provider(record)
+        # A previous cancellation may have succeeded despite a lost response.
+        payment = await self.refresh_payment(ctx, payment_id)
+        if payment.status in (PaymentStatus.CANCELED, PaymentStatus.EXPIRED):
+            return payment
+        if payment.status != PaymentStatus.PENDING or not payment.provider_payment_id:
+            raise InvalidTransition("A settled invoice must use the refund workflow.")
+        async with self._repository.transaction(ctx.business_id, write=False) as transaction:
+            await require_chat_member(transaction, ctx, manager=True)
+        try:
+            async with asyncio.timeout(self._timeout):
+                if PaymentCapability.CANCEL_PAYMENT not in await self._provider.capabilities():
+                    raise ProviderUnavailable("This provider cannot cancel an invoice.")
+                provider = cast(CancellablePaymentProvider, self._provider)
+                observation = await provider.cancel_payment(payment.provider_payment_id)
+        except TimeoutError:
+            raise OutcomeUnknown("Check the provider status before repeating cancellation.") from None
+        await self._record_observation(ctx.business_id, payment_id, observation)
         return await self.get_payment(ctx, payment_id)
 
     def _check_provider(self, record: PaymentRecord) -> None:
@@ -300,7 +342,7 @@ class PaymentService:
                     return
                 await transaction.payments.record_response(payment_id, observed)
                 order = await transaction.get_order(payment.order_id)
-                await _apply_order_status(transaction, order)
+                await apply_order_payment_status(transaction, order)
                 if payment.status != observed.status:
                     await self._event(transaction, business_id, payment, observed.status)
         except (OutcomeUnknown, sqlite3.Error) as error:

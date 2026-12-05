@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID
 
 import aiosqlite
 import pytest
@@ -167,6 +168,20 @@ async def test_group_order_to_mock_payment_and_paid_status(telegram):
     status = posted(await feed(message(18, OWNER, GROUP, "/status")))
     assert "Оплачен" in status.text and "payments.invalid" not in status.text
     assert (await order_service.get_current_or_latest(ctx)).status == OrderStatus.PAID
+    payment_id = UUID(hex=payment_button.split(":")[1])
+    allocation, = await order_service.allocations(ctx, draft.id)
+    instructions = posted(await feed(message(19, ALICE, ALICE.id, f"/refund {GROUP} {payment_id}")))
+    assert str(allocation.id) in instructions.text
+    requested = posted(await feed(message(
+        20, ALICE, ALICE.id, f"/refund {GROUP} {payment_id} {allocation.id}:100 | Часть заказа",
+    )))
+    refund_id = requested.text.split("ID: ", 1)[1].splitlines()[0]
+    denied_refund = posted(await feed(message(21, ALICE, GROUP, f"/approve_refund {refund_id}")))
+    assert "нет прав" in denied_refund.text
+    approval = button(posted(await feed(message(22, OWNER, GROUP, f"/approve_refund {refund_id}"))))
+    done = posted(await feed(callback(23, OWNER, GROUP, approval)))
+    assert "выполнен" in done.text and "1,00 RUB" in done.text
+    assert "Частичный возврат" in posted(await feed(message(24, ALICE, ALICE.id, "/my"))).text
 
 
 @pytest.mark.asyncio
