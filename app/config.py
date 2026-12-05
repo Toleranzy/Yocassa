@@ -18,3 +18,4 @@ class Settings(BaseSettings):
     llm_provider: Literal["mock", "openai"] = "mock"
     llm_model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = "gpt-4.1-mini"
     llm_api_key: SecretStr | None = None
+    telegram_bot_token: SecretStr | None = None

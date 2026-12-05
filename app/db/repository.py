@@ -10,7 +10,7 @@ from uuid import UUID
 import aiosqlite
 
 from app.catalog.search import normalize_catalog_name
-from app.contracts import Conflict, InvalidInput, NotFound
+from app.contracts import Conflict, InvalidInput, NotFound, TenantContext
 from app.db.models import (
     AllocationDTO,
     CatalogItemDTO,
@@ -27,7 +27,7 @@ from app.db.models import (
 from app.db.payments import PaymentStore
 
 
-_MIGRATIONS = ("schema.sql", "catalog_imports.sql")
+_MIGRATIONS = ("schema.sql", "catalog_imports.sql", "telegram_updates.sql")
 
 
 class Repository:
@@ -59,6 +59,34 @@ class Repository:
                     raise RuntimeError(f"Incomplete SQLite schema statement in {migration}.")
             if version < len(_MIGRATIONS):
                 await connection.execute(f"PRAGMA user_version = {len(_MIGRATIONS)}")
+
+    async def resolve_telegram_context(self, actor_id: int, chat_id: int | None) -> TenantContext:
+        async with self._connection_transaction(write=False) as connection:
+            rows = await connection.execute_fetchall(
+                """
+                SELECT chats.business_id, chats.telegram_chat_id
+                FROM business_chats AS chats
+                JOIN business_members AS members ON members.business_id = chats.business_id
+                WHERE chats.enabled = 1 AND members.enabled = 1 AND members.telegram_user_id = ?
+                  AND (? IS NULL OR chats.telegram_chat_id = ?)
+                LIMIT 2
+                """,
+                (actor_id, chat_id, chat_id),
+            )
+        if not rows:
+            raise NotFound("No active Telegram group for this user.")
+        if len(rows) != 1:
+            raise Conflict("Select a Telegram group explicitly.")
+        row = rows[0]
+        return TenantContext(UUID(row["business_id"]), actor_id, row["telegram_chat_id"])
+
+    async def claim_telegram_update(self, bot_id: int, update_id: int) -> bool:
+        async with self._connection_transaction(write=True) as connection:
+            async with connection.execute(
+                "INSERT INTO telegram_updates VALUES (?, ?) ON CONFLICT DO NOTHING",
+                (bot_id, update_id),
+            ) as cursor:
+                return cursor.rowcount == 1
 
     @asynccontextmanager
     async def transaction(self, business_id: UUID, *, write: bool = True) -> AsyncIterator["UnitOfWork"]:
@@ -325,6 +353,16 @@ class UnitOfWork:
              AND business_chats.telegram_chat_id = orders.chat_id
             WHERE orders.business_id = ? AND orders.chat_id = ?
               AND business_chats.enabled = 1 AND orders.status NOT IN ('paid', 'cancelled')
+            """,
+            (str(self._business_id), chat_id),
+        )
+        return await self.get_order(UUID(rows[0]["id"])) if rows else None
+
+    async def get_latest_order(self, chat_id: int) -> OrderDTO | None:
+        rows = await self._connection.execute_fetchall(
+            """
+            SELECT id FROM orders WHERE business_id = ? AND chat_id = ?
+            ORDER BY created_at DESC, rowid DESC LIMIT 1
             """,
             (str(self._business_id), chat_id),
         )

@@ -1,0 +1,1 @@
+"""Telegram routing for Yocassa."""

@@ -111,6 +111,11 @@ class OrderService:
             await require_chat_member(transaction, ctx)
             return await transaction.get_active_order(ctx.chat_id)
 
+    async def get_current_or_latest(self, ctx: TenantContext) -> OrderDTO | None:
+        async with self._repository.transaction(ctx.business_id, write=False) as transaction:
+            await require_chat_member(transaction, ctx)
+            return await transaction.get_active_order(ctx.chat_id) or await transaction.get_latest_order(ctx.chat_id)
+
     async def history(self, ctx: TenantContext, order_id: UUID) -> tuple[OrderEvent, ...]:
         async with self._repository.transaction(ctx.business_id, write=False) as transaction:
             await require_chat_member(transaction, ctx)
