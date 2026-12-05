@@ -106,7 +106,7 @@ async def test_initialize_is_repeatable_and_keeps_data(database):
     async with repository.transaction(FIRST_BUSINESS) as transaction:
         assert (await transaction.get_catalog_item(FIRST_ITEM)).sku == "SKU"
     async with aiosqlite.connect(path) as connection:
-        assert await connection.execute_fetchall("PRAGMA user_version") == [(1,)]
+        assert await connection.execute_fetchall("PRAGMA user_version") == [(2,)]
         assert await connection.execute_fetchall("PRAGMA foreign_key_check") == []
 
 
@@ -114,11 +114,11 @@ async def test_initialize_is_repeatable_and_keeps_data(database):
 async def test_initialize_refuses_unknown_schema_version(tmp_path):
     path = tmp_path / "orders.sqlite3"
     async with aiosqlite.connect(path) as connection:
-        await connection.execute("PRAGMA user_version = 2")
-    with pytest.raises(RuntimeError, match="Unsupported SQLite schema version: 2"):
+        await connection.execute("PRAGMA user_version = 3")
+    with pytest.raises(RuntimeError, match="Unsupported SQLite schema version: 3"):
         await Repository(path).initialize()
     async with aiosqlite.connect(path) as connection:
-        assert await connection.execute_fetchall("PRAGMA user_version") == [(2,)]
+        assert await connection.execute_fetchall("PRAGMA user_version") == [(3,)]
 
 
 @pytest.mark.asyncio

@@ -28,5 +28,9 @@ class InvalidInput(Exception):
     """A value does not satisfy the storage or domain contract."""
 
 
+class Forbidden(Exception):
+    """The actor lacks permission in the current scope."""
+
+
 class Conflict(Exception):
     """A write conflicts with the current state."""

@@ -57,6 +57,14 @@ class CatalogItemDTO:
     description: str
     price: Money
     active: bool
+    unit: str = ""
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    actor_id: int
+    request_json: str
+    result_json: str
 
 
 @dataclass(frozen=True)

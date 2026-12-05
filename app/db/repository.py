@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from datetime import timezone
 from importlib.resources import files
 from pathlib import Path
+from unicodedata import normalize
 from uuid import UUID
 
 import aiosqlite
@@ -12,6 +13,7 @@ import aiosqlite
 from app.contracts import Conflict, InvalidInput, NotFound
 from app.db.models import (
     CatalogItemDTO,
+    CommandResult,
     Money,
     OrderDTO,
     OrderEvent,
@@ -23,6 +25,13 @@ from app.db.models import (
 )
 
 
+_MIGRATIONS = ("schema.sql", "catalog_imports.sql")
+
+
+def _normalize_catalog_name(value: str) -> str:
+    return " ".join(normalize("NFKC", value).casefold().split())
+
+
 class Repository:
     def __init__(self, path: str | Path) -> None:
         if str(path) == ":memory:":
@@ -30,33 +39,33 @@ class Repository:
         self._path = Path(path)
 
     async def initialize(self) -> None:
-        """Create schema v1 atomically. Keep an existing supported database intact."""
+        """Apply pending migrations atomically, starting from the recorded version."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        async with self._write_transaction() as connection:
+        async with self._connection_transaction(write=True) as connection:
             async with connection.execute("PRAGMA user_version") as cursor:
                 row = await cursor.fetchone()
             version = row[0]
-            if version == 1:
-                return
-            if version != 0:
+            if not 0 <= version <= len(_MIGRATIONS):
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}.")
 
             # executescript would commit the open transaction before running DDL.
-            schema = files("app.db").joinpath("schema.sql").read_text(encoding="utf-8")
-            statement = ""
-            for line in schema.splitlines(keepends=True):
-                statement += line
-                if sqlite3.complete_statement(statement):
-                    await connection.execute(statement)
-                    statement = ""
-            if statement.strip():
-                raise RuntimeError("Incomplete SQLite schema statement.")
-            await connection.execute("PRAGMA user_version = 1")
+            for migration in _MIGRATIONS[version:]:
+                schema = files("app.db").joinpath(migration).read_text(encoding="utf-8")
+                statement = ""
+                for line in schema.splitlines(keepends=True):
+                    statement += line
+                    if sqlite3.complete_statement(statement):
+                        await connection.execute(statement)
+                        statement = ""
+                if statement.strip():
+                    raise RuntimeError(f"Incomplete SQLite schema statement in {migration}.")
+            if version < len(_MIGRATIONS):
+                await connection.execute(f"PRAGMA user_version = {len(_MIGRATIONS)}")
 
     @asynccontextmanager
-    async def transaction(self, business_id: UUID) -> AsyncIterator["UnitOfWork"]:
-        """Open an existing business's write transaction."""
-        async with self._write_transaction() as connection:
+    async def transaction(self, business_id: UUID, *, write: bool = True) -> AsyncIterator["UnitOfWork"]:
+        """Open an existing business's transaction."""
+        async with self._connection_transaction(write=write) as connection:
             business = await connection.execute_fetchall(
                 "SELECT 1 FROM businesses WHERE id = ?", (str(business_id),)
             )
@@ -65,11 +74,13 @@ class Repository:
             yield UnitOfWork(connection, business_id)
 
     @asynccontextmanager
-    async def _write_transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+    async def _connection_transaction(self, *, write: bool) -> AsyncIterator[aiosqlite.Connection]:
         async with aiosqlite.connect(self._path, timeout=5) as connection:
             connection.row_factory = sqlite3.Row
             await connection.execute("PRAGMA foreign_keys = ON")
-            await connection.execute("BEGIN IMMEDIATE")
+            if not write:
+                await connection.execute("PRAGMA query_only = ON")
+            await connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
                 yield connection
             except BaseException:
@@ -84,25 +95,130 @@ class UnitOfWork:
         self._connection = connection
         self._business_id = business_id
 
+    async def get_business_currency(self) -> str:
+        rows = await self._connection.execute_fetchall(
+            "SELECT currency FROM businesses WHERE id = ?", (str(self._business_id),)
+        )
+        return rows[0]["currency"]
+
     async def get_catalog_item(self, item_id: UUID) -> CatalogItemDTO:
         rows = await self._connection.execute_fetchall(
             """
-            SELECT sku, name, description, unit_price_minor, currency, active
+            SELECT id, sku, name, description, unit_price_minor, currency, active, unit
             FROM catalog_items WHERE business_id = ? AND id = ?
             """,
             (str(self._business_id), str(item_id)),
         )
         if not rows:
             raise NotFound("Catalog item not found.")
-        row = rows[0]
+        return self._catalog_item_from_row(rows[0])
+
+    def _catalog_item_from_row(self, row: sqlite3.Row) -> CatalogItemDTO:
         return CatalogItemDTO(
-            id=item_id,
+            id=UUID(row["id"]),
             business_id=self._business_id,
             sku=row["sku"],
             name=row["name"],
             description=row["description"],
             price=Money(row["unit_price_minor"], row["currency"]),
             active=bool(row["active"]),
+            unit=row["unit"],
+        )
+
+    async def search_catalog(self, query: str, *, limit: int) -> tuple[CatalogItemDTO, ...]:
+        name_query = _normalize_catalog_name(query)
+        if not name_query:
+            return ()
+        await self._connection.create_function(
+            "normalize_catalog_name", 1, _normalize_catalog_name, deterministic=True
+        )
+        rows = await self._connection.execute_fetchall(
+            """
+            SELECT id, sku, name, description, unit_price_minor, currency, active, unit,
+                CASE
+                    WHEN sku = :sku THEN 0
+                    WHEN normalize_catalog_name(name) = :name THEN 1
+                    WHEN instr(normalize_catalog_name(name), :name) > 0 THEN 2
+                END AS rank
+            FROM catalog_items
+            WHERE business_id = :business_id AND active = 1 AND rank IS NOT NULL
+            ORDER BY rank, sku LIMIT :limit
+            """,
+            {"sku": query.strip(), "name": name_query, "business_id": str(self._business_id), "limit": limit},
+        )
+        return tuple(self._catalog_item_from_row(row) for row in rows)
+
+    async def upsert_catalog_item(self, item: CatalogItemDTO) -> bool:
+        """Preserve the ID for an existing SKU. Return whether the row was inserted."""
+        if item.business_id != self._business_id:
+            raise NotFound("Catalog item not found.")
+        values = (
+            item.name, item.description, item.price.amount_minor, item.price.currency, item.active, item.unit
+        )
+        scope = (str(self._business_id), item.sku)
+        async with self._connection.execute(
+            """
+            UPDATE catalog_items SET name = ?, description = ?, unit_price_minor = ?,
+                currency = ?, active = ?, unit = ? WHERE business_id = ? AND sku = ?
+            """,
+            (*values, *scope),
+        ) as cursor:
+            if cursor.rowcount:
+                return False
+        await self._connection.execute(
+            """
+            INSERT INTO catalog_items
+                (business_id, sku, id, name, description, unit_price_minor, currency, active, unit)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (*scope, str(item.id), *values),
+        )
+        return True
+
+    async def save_catalog_preview(self, preview_id: UUID, actor_id: int, rows_json: str) -> None:
+        await self._connection.execute(
+            """
+            INSERT INTO catalog_import_previews (business_id, id, actor_id, rows_json)
+            VALUES (?, ?, ?, ?)
+            """,
+            (str(self._business_id), str(preview_id), actor_id, rows_json),
+        )
+
+    async def get_catalog_preview(self, preview_id: UUID, actor_id: int) -> str:
+        rows = await self._connection.execute_fetchall(
+            "SELECT rows_json FROM catalog_import_previews WHERE business_id = ? AND id = ? AND actor_id = ?",
+            (str(self._business_id), str(preview_id), actor_id),
+        )
+        if not rows:
+            raise NotFound("Catalog import preview not found.")
+        return rows[0]["rows_json"]
+
+    async def delete_catalog_preview(self, preview_id: UUID, actor_id: int) -> None:
+        await self._connection.execute(
+            "DELETE FROM catalog_import_previews WHERE business_id = ? AND id = ? AND actor_id = ?",
+            (str(self._business_id), str(preview_id), actor_id),
+        )
+
+    async def get_command_result(self, operation: str, key: str) -> CommandResult | None:
+        rows = await self._connection.execute_fetchall(
+            """
+            SELECT actor_id, request_json, result_json FROM command_results
+            WHERE business_id = ? AND operation = ? AND request_key = ?
+            """,
+            (str(self._business_id), operation, key),
+        )
+        return CommandResult(*rows[0]) if rows else None
+
+    async def save_command_result(
+        self, operation: str, key: str, *, actor_id: int, request_json: str, result_json: str
+    ) -> None:
+        await self._connection.execute(
+            """
+            INSERT INTO command_results
+                (business_id, operation, request_key, actor_id, request_json, result_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (str(self._business_id), operation, key, actor_id, request_json, result_json),
         )
 
     async def get_role(self, actor_id: int) -> Role | None:
