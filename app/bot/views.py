@@ -2,7 +2,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from iso4217 import Currency
 
 from app.db.models import Money, OrderDTO, OrderStatus, ParticipantStatus
-from app.payments.base import PaymentDTO, PaymentStatus
+from app.payments.base import PaymentStatus
 
 
 _ORDER_STATUS = {
@@ -49,7 +49,10 @@ def money(amount: Money) -> str:
 
 
 def order_summary(order: OrderDTO) -> str:
-    lines = [f"{item.name_snapshot} × {item.quantity}" for item in order.items]
+    lines = []
+    for item in order.items:
+        subtotal = Money(item.quantity * item.unit_price_snapshot.amount_minor, item.unit_price_snapshot.currency)
+        lines.append(f"{item.name_snapshot} × {item.quantity} · {money(subtotal)}")
     title = f"{_ORDER_STATUS[order.status]}. Итого: {money(order.total)}"
     if not lines:
         return f"{title}\nВ заказе пока нет позиций."
@@ -61,7 +64,19 @@ def my_share(order: OrderDTO, actor_id: int) -> str:
     if share is None:
         return "В этом заказе у вас нет позиций."
     status = next(participant.status for participant in order.participants if participant.user_id == actor_id)
-    return f"Ваша доля: {money(share)}. {_SHARE_STATUS[status]}."
+    details = (
+        _ORDER_STATUS[order.status] if order.status in
+        (OrderStatus.DRAFT, OrderStatus.COLLECTING, OrderStatus.AWAITING_CONFIRMATION) else participant_status(status)
+    )
+    return f"Ваша доля: {money(share)}. {details}."
+
+
+def participant_status(status: ParticipantStatus) -> str:
+    return _SHARE_STATUS[status]
+
+
+def payment_status(status: PaymentStatus) -> str:
+    return _PAYMENT_STATUS[status]
 
 
 def order_button(order: OrderDTO, action: str) -> InlineKeyboardMarkup:
@@ -69,16 +84,3 @@ def order_button(order: OrderDTO, action: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text=labels[action], callback_data=f"o:{action}:{order.id.hex}:{order.version}")
     ]])
-
-
-def payment_view(payment: PaymentDTO, chat_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
-    label = "Тестовый счёт" if payment.mode == "mock" else "Счёт"
-    text = f"{label}: {money(payment.amount)}. {_PAYMENT_STATUS[payment.status]}.\nID: {payment.id}"
-    if payment.confirmation_url:
-        text += f"\n{payment.confirmation_url}"
-    button = None
-    if payment.mode == "mock" and payment.status == PaymentStatus.PENDING and payment.confirmation_url:
-        button = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Симулировать оплату", callback_data=f"m:{payment.id.hex}:{chat_id}")
-        ]])
-    return text, button

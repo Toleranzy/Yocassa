@@ -212,6 +212,19 @@ class PaymentService:
             record = await _read_payment(transaction, ctx, payment_id)
         return _visible_payment(record.payment, ctx.actor_id)
 
+    async def current_invoice(self, ctx: TenantContext, order_id: UUID) -> PaymentDTO | None:
+        async with self._repository.transaction(ctx.business_id, write=False) as transaction:
+            await require_chat_member(transaction, ctx)
+            await get_chat_order(transaction, ctx, order_id)
+            allocations = await transaction.get_allocations(order_id)
+            selection = tuple(sorted(a.id for a in allocations if a.payer_id == ctx.actor_id))
+            live = await transaction.payments.live_allocations(order_id)
+            ids = {live.get(allocation_id) for allocation_id in selection}
+            if len(ids) != 1 or None in ids:
+                return None
+            record = await _read_payment(transaction, ctx, next(iter(ids)), payer_only=True)
+            return record.payment if record.payment.allocation_ids == selection else None
+
     async def refresh_payment(self, ctx: TenantContext, payment_id: UUID) -> PaymentDTO:
         async with self._repository.transaction(ctx.business_id, write=False) as transaction:
             record = await _read_payment(transaction, ctx, payment_id)

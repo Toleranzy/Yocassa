@@ -1,24 +1,30 @@
+import asyncio
 from collections.abc import Mapping
+from functools import partial
 from uuid import UUID
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, LinkPreviewOptions, Message, Update
+from aiogram.types import CallbackQuery, InlineKeyboardButton, LinkPreviewOptions, Message, Update
 
 from app.ai.agent import IntentExtractor
 from app.ai.provider import IntentProviderUnavailable
 from app.ai.resolver import OrderIntentResolver, ProposedEdit
 from app.ai.schemas import Clarify
 from app.bot.corrections import CorrectionHandlers
+from app.bot.interactions import PAGE_SIZE, Click, Interactions, StaleButton, keyboard, page_rows
 from app.bot.onboarding import SetupHandlers, TelegramPermissionsUnavailable
-from app.bot.views import my_share, order_button, order_summary, payment_view
+from app.bot.order_cards import OrderCards
+from app.bot.refund_cards import RefundCards
+from app.bot.views import money, my_share, order_button, order_summary, payment_status
 from app.catalog.service import CatalogService
 from app.contracts import Conflict, Forbidden, InvalidInput, InvalidTransition, NotFound, RequestKey, TenantContext
 from app.db.models import OrderDTO, OrderStatus, Role
 from app.db.repository import Repository
 from app.onboarding.service import OnboardingService
-from app.orders.commands import RemoveParticipant
+from app.orders.commands import AddItem, RemoveParticipant
 from app.orders.service import OrderService
 from app.payments.base import OutcomeUnknown, PaymentDTO, PaymentStatus, ProviderUnavailable
 from app.payments.connections import PaymentConnections
@@ -37,8 +43,7 @@ _HELP = (
     "/confirm — подтверждение с оплатой за другого участника для менеджера.\n"
     "/setup — настройка бизнеса администратором, /join — участие в заказах группы.\n"
     "/remind — напоминания, /refund — запрос возврата в личном чате.\n"
-    "В личном чате: /my — ваша доля, /pay — счёт. "
-    "Если доступно несколько групп, укажите её ID после команды."
+    "В личном чате: /my — ваша корзина, /pay — счёт. /refunds показывает менеджеру запросы в группе."
 )
 
 
@@ -57,18 +62,23 @@ _ERRORS = {
     ProviderUnavailable: "Платёжное подключение сейчас недоступно.",
     TelegramPermissionsUnavailable: "Не удалось проверить права в Telegram. Проверьте права бота в группе.",
     GroupSelectionRequired: "Укажите ID группы после команды, например /pay -1001234567890.",
+    StaleButton: "Эта кнопка устарела. Откройте свежую карточку через /start, /order или /setup.",
 }
 
 
 class TelegramBot:
     def __init__(
-        self, repository: Repository, extractor: IntentExtractor, connections: PaymentConnections,
+        self, repository: Repository, extractor: IntentExtractor, connections: PaymentConnections, ui: Interactions,
+        refunds: RefundService,
     ) -> None:
         self.repository = repository
         self.extractor = extractor
         self.orders = OrderService(repository)
         self.resolver = OrderIntentResolver(CatalogService(repository), self.orders)
         self.payments = PaymentService(repository, connections)
+        self.ui = ui
+        self.cards = OrderCards(repository, self.orders, ui)
+        self.refund_cards = RefundCards(repository, self.orders, refunds, ui)
 
     async def context(self, message: Message, actor_id: int, selected: int | None = None) -> TenantContext:
         if message.chat.type in _GROUPS:
@@ -84,20 +94,77 @@ class TelegramBot:
         async with self.repository.transaction(context.business_id, write=False) as transaction:
             return await transaction.get_role(context.actor_id)
 
-    async def send_summary(self, message: Message, ctx: TenantContext, order: OrderDTO, *, actions: bool) -> None:
-        keyboard = None
-        if actions and message.chat.type in _GROUPS and await self.role(ctx) in (Role.OWNER, Role.MANAGER):
+    async def send_summary(
+        self, message: Message, ctx: TenantContext, order: OrderDTO, *, actions: bool, show_share: bool = False,
+    ) -> None:
+        manager = await self.role(ctx) in (Role.OWNER, Role.MANAGER)
+        rows = []
+        if actions and message.chat.type in _GROUPS and manager:
             if order.status == OrderStatus.COLLECTING and order.items:
-                keyboard = order_button(order, "r")
+                rows.extend(order_button(order, "r").inline_keyboard)
             elif order.status == OrderStatus.AWAITING_CONFIRMATION:
-                keyboard = order_button(order, "c")
-        await message.answer(order_summary(order), reply_markup=keyboard)
+                rows.extend(self.cards.confirmation_menu(message.chat.id, order).inline_keyboard)
+        rows.append([self.cards.cart_button(message.chat.id, ctx.chat_id)])
+        extra = self.cards.progress(order)[:1600] if manager else (
+            "\nОжидает оплаты" if order.status == OrderStatus.CONFIRMED else ""
+        )
+        if show_share:
+            extra += "\n" + my_share(order, ctx.actor_id)
+        text = order_summary(order)[:4000 - len(extra)] + extra
+        await message.answer(text, reply_markup=keyboard(*rows))
 
     async def send_payment(self, message: Message, context: TenantContext, payment: PaymentDTO) -> None:
-        text, keyboard = payment_view(payment, context.chat_id)
+        order = await self.orders.get(context, payment.order_id)
+        allocations = await self.orders.allocations(context, order.id)
+        selected = set(payment.allocation_ids)
+        names = {line.id: line.name_snapshot for line in order.items}
+        lines = "\n".join(f"{names[row.order_item_id][:100]} × {row.quantity}" for row in allocations if row.id in selected)
+        async with self.repository.transaction(context.business_id, write=False) as transaction:
+            name = await transaction.get_business_name()
+        label = "Тестовый счёт" if payment.mode == "mock" else "Счёт"
+        text = f"{name}\n{label} на {money(payment.amount)}\n{payment_status(payment.status)}.\n{lines[:2900]}"
+        rows = []
+        if payment.status == PaymentStatus.PENDING and payment.confirmation_url:
+            button = (
+                InlineKeyboardButton(text="Симулировать оплату", callback_data=f"m:{payment.id.hex}:{context.chat_id}")
+                if payment.mode == "mock" else InlineKeyboardButton(text="Оплатить", url=payment.confirmation_url)
+            )
+            rows.append([button])
+        rows.append([self.ui.button(
+            "Обновить статус", message.chat.id, context.actor_id,
+            partial(self.payment_button, ctx=context, payment_id=payment.id, refresh=True),
+        )])
+        if payment.status in (PaymentStatus.SUCCEEDED, PaymentStatus.PARTIALLY_REFUNDED):
+            if payment.mode == "mock":
+                rows.append([self.ui.button(
+                    "Запросить возврат", message.chat.id, context.actor_id,
+                    partial(self.refund_cards.start, ctx=context, payment_id=payment.id),
+                )])
+            else:
+                text += "\nВозврат через это платёжное подключение недоступен."
+        rows.append([self.ui.button(
+            "Данные счёта", message.chat.id, context.actor_id,
+            partial(self.payment_button, ctx=context, payment_id=payment.id, refresh=False),
+        )])
         await message.answer(
-            text, reply_markup=keyboard, link_preview_options=LinkPreviewOptions(is_disabled=True),
+            text, reply_markup=keyboard(*rows), link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
+
+    async def payment_button(self, click: Click, *, ctx: TenantContext, payment_id: UUID, refresh: bool) -> None:
+        current = await self.repository.resolve_telegram_context(click.actor_id, ctx.chat_id)
+        if current != ctx:
+            raise Forbidden("The payment context has changed.")
+        payment = await self.payments.get_payment(ctx, payment_id)
+        if payment.payer_id != ctx.actor_id:
+            raise Forbidden("Only the payer can open the invoice.")
+        if not refresh:
+            await click.message.answer(f"ID счёта: {payment.id}\nID группы: {ctx.chat_id}")
+            return
+        try:
+            payment = await self.payments.refresh_payment(ctx, payment_id)
+        except (OutcomeUnknown, ProviderUnavailable):
+            await click.message.answer("Провайдер пока не подтвердил статус. Будет показан последний известный статус.")
+        await self.send_payment(click.message, ctx, payment)
 
     @staticmethod
     def actor(message: Message) -> int:
@@ -118,12 +185,94 @@ class TelegramBot:
         return value
 
     async def help(self, message: Message) -> None:
-        actor_id = self.actor(message)
-        personal = f"\nВаш ID для назначения плательщика: {actor_id}." if message.chat.type == ChatType.PRIVATE else ""
-        await message.answer(_HELP + personal)
+        self.actor(message)
+        buttons = [
+            self.ui.button(text, message.chat.id, None, partial(self.quick_button, action=action))
+            for text, action in (("Моя корзина", "cart"), ("Оплатить", "pay"), ("Статус заказа", "status"), ("Помощь", "help"))
+        ]
+        await message.answer(_HELP, reply_markup=keyboard(buttons[:2], buttons[2:]))
+
+    async def personal_id(self, message: Message) -> None:
+        if message.chat.type != ChatType.PRIVATE:
+            raise Forbidden("Open your Telegram ID in the private chat.")
+        await message.answer(f"Ваш Telegram ID: {self.actor(message)}.")
+
+    async def quick_button(self, click: Click, *, action: str) -> None:
+        if action == "help":
+            await click.message.answer(_HELP)
+        elif click.message.chat.type in _GROUPS:
+            if action == "pay":
+                await click.message.answer("Откройте личный чат с ботом и выберите «Оплатить» в /start.")
+                return
+            await self.group_action(click, action=action, group_id=click.message.chat.id)
+        else:
+            await self.choose_group(click, action=action)
+
+    async def choose_group(self, click: Click, *, action: str, page: int = 0) -> None:
+        groups = await self.repository.telegram_groups(click.actor_id)
+        if not groups:
+            await click.message.answer("Сначала выполните /join в подключённой группе бизнеса.")
+            return
+        if len(groups) == 1:
+            await self.group_action(click, action=action, group_id=groups[0][0])
+            return
+        start = page * PAGE_SIZE
+        if not 0 <= start < len(groups):
+            raise StaleButton("The group list has changed.")
+        async def group_label(group_id: int, business: str) -> tuple[int, str]:
+            try:
+                group = await click.message.bot.get_chat(group_id, request_timeout=5)
+            except TelegramAPIError:
+                return group_id, business
+            if group.title and group.title != business:
+                return group_id, f"{business} · {group.title}"
+            return group_id, business
+
+        labels = dict(await asyncio.gather(*(
+            group_label(group_id, business) for group_id, business in groups[start:start + PAGE_SIZE]
+        )))
+
+        def row(index, group):
+            group_id, _ = group
+            return [self.ui.button(
+                f"{index}. {labels[group_id][:58]}", click.message.chat.id, click.actor_id,
+                partial(self.group_action, action=action, group_id=group_id),
+            )]
+
+        def navigate(destination, label):
+            return self.ui.button(
+                label, click.message.chat.id, click.actor_id, partial(self.choose_group, action=action, page=destination),
+            )
+
+        await click.message.answer("Выберите группу по названию.", reply_markup=keyboard(
+            *page_rows(groups, page, row, navigate),
+        ))
+
+    async def group_action(self, click: Click, *, action: str, group_id: int) -> None:
+        ctx = await self.repository.resolve_telegram_context(click.actor_id, group_id)
+        if action == "pay":
+            if click.message.chat.type != ChatType.PRIVATE:
+                raise Forbidden("The invoice can be sent only to a private chat.")
+            await self.open_invoice(click.message, ctx, click.key)
+        elif action == "cart":
+            await self.cards.open_cart(click, group_id=group_id)
+        else:
+            order = await self.orders.get_current_or_latest(ctx)
+            if order is None:
+                await click.message.answer("Заказов пока нет.")
+            else:
+                await self.send_summary(click.message, ctx, order, actions=False)
 
     async def summary(self, message: Message, command: CommandObject) -> None:
         if message.chat.type not in _GROUPS:
+            if command.command == "status" and message.chat.type == ChatType.PRIVATE:
+                click = Click(message, self.actor(message), RequestKey("telegram-status"))
+                selected = self.selected_group(command)
+                if selected is None:
+                    await self.choose_group(click, action="status")
+                else:
+                    await self.group_action(click, action="status", group_id=selected)
+                return
             await message.answer("Откройте /order или /status в группе заказа. В личном чате используйте /my или /pay.")
             return
         ctx = await self.context(message, self.actor(message))
@@ -137,7 +286,11 @@ class TelegramBot:
         if message.chat.type != ChatType.PRIVATE:
             await message.answer("Откройте /my в личном чате с ботом.")
             return
-        ctx = await self.context(message, self.actor(message), self.selected_group(command))
+        actor_id, selected = self.actor(message), self.selected_group(command)
+        if selected is None:
+            await self.choose_group(Click(message, actor_id, RequestKey("telegram-cart")), action="cart")
+            return
+        ctx = await self.context(message, actor_id, selected)
         order = await self.orders.get_current_or_latest(ctx)
         await message.answer(my_share(order, ctx.actor_id) if order else "Заказов пока нет.")
 
@@ -180,7 +333,7 @@ class TelegramBot:
                 return
             await message.answer(
                 f"/confirm {order.id} {order.version} ID_участника:ID_плательщика\n"
-                "Укажите одну или несколько пар через пробел. Свой ID участники видят в личном /start."
+                "Укажите одну или несколько пар через пробел. Свой ID участники видят в личном /id."
             )
             return
 
@@ -204,9 +357,17 @@ class TelegramBot:
 
     async def pay(self, message: Message, command: CommandObject, request_prefix: str) -> None:
         if message.chat.type != ChatType.PRIVATE:
-            await message.answer("Откройте /pay в личном чате с ботом. ID этой группы: " + str(message.chat.id))
+            await message.answer("Откройте /pay в личном чате с ботом и выберите нужную группу.")
             return
-        ctx = await self.context(message, self.actor(message), self.selected_group(command))
+        actor_id, selected = self.actor(message), self.selected_group(command)
+        key = RequestKey(request_prefix + ":pay")
+        if selected is None:
+            await self.choose_group(Click(message, actor_id, key), action="pay")
+            return
+        ctx = await self.context(message, actor_id, selected)
+        await self.open_invoice(message, ctx, key)
+
+    async def open_invoice(self, message: Message, ctx: TenantContext, key: RequestKey) -> None:
         order = await self.orders.get_current_or_latest(ctx)
         if order is None or order.status not in (OrderStatus.CONFIRMED, OrderStatus.PARTIALLY_PAID, OrderStatus.PAID):
             await message.answer("Счёт появится после подтверждения заказа.")
@@ -216,12 +377,22 @@ class TelegramBot:
         if not selected or not any(a.amount.amount_minor for a in allocations if a.id in selected):
             await message.answer("У вас нет назначенных долей к оплате.")
             return
-        payment = await self.payments.issue_invoice(
-            ctx, order.id, selected, expected_version=order.version, key=RequestKey(request_prefix + ":pay"),
-        )
-        if payment.status == PaymentStatus.CREATING:
-            payment = await self.payments.refresh_payment(ctx, payment.id)
-        elif payment.mode == "mcp" and payment.status == PaymentStatus.PENDING:
+        try:
+            payment = await self.payments.current_invoice(ctx, order.id)
+            if payment is None:
+                payment = await self.payments.issue_invoice(
+                    ctx, order.id, selected, expected_version=order.version,
+                    key=RequestKey(f"{key.value}:{order.id}:{order.version}"),
+                )
+        except OutcomeUnknown:
+            payment = await self.payments.current_invoice(ctx, order.id)
+            if payment is None:
+                raise
+            await self.send_payment(message, ctx, payment)
+            return
+        if payment.status == PaymentStatus.CREATING or (
+            payment.mode == "mcp" and payment.status == PaymentStatus.PENDING
+        ):
             try:
                 payment = await self.payments.refresh_payment(ctx, payment.id)
             except (OutcomeUnknown, ProviderUnavailable):
@@ -249,6 +420,8 @@ class TelegramBot:
             await self.send_summary(message, ctx, revised, actions=True)
 
     async def text(self, message: Message, request_prefix: str) -> None:
+        if await self.ui.handle_text(message):
+            return
         if message.chat.type not in _GROUPS:
             return
         try:
@@ -258,7 +431,9 @@ class TelegramBot:
         intent = await self.extractor.extract(message.text, locale="ru")
         resolution = await self.resolver.resolve(ctx, intent, locale="ru")
         if isinstance(resolution, Clarify):
-            await message.answer(resolution.question)
+            await message.answer(resolution.question, reply_markup=keyboard([
+                self.cards.cart_button(message.chat.id, ctx.chat_id, ctx.actor_id),
+            ]))
         if isinstance(resolution, ProposedEdit):
             order_id, version = resolution.order_id, resolution.expected_version
             if order_id is None:
@@ -267,7 +442,7 @@ class TelegramBot:
             revised = await self.orders.edit(
                 ctx, order_id, resolution.edit, expected_version=version, key=RequestKey(request_prefix + ":edit"),
             )
-            await self.send_summary(message, ctx, revised, actions=True)
+            await self.send_summary(message, ctx, revised, actions=True, show_share=isinstance(resolution.edit, AddItem))
 
     async def order_callback(self, callback: CallbackQuery, request_prefix: str) -> None:
         message = callback.message
@@ -310,10 +485,12 @@ def build_dispatcher(
     *, mcp_connection_refs: Mapping[int, str] | None = None, connections: PaymentConnections | None = None,
 ) -> Dispatcher:
     connections = connections or PaymentConnections(provider)
-    handlers = TelegramBot(repository, extractor, connections)
-    setup = SetupHandlers(OnboardingService(repository, mcp_connection_refs=mcp_connection_refs))
+    ui = Interactions()
+    refunds = RefundService(repository, connections)
+    handlers = TelegramBot(repository, extractor, connections, ui, refunds)
+    setup = SetupHandlers(OnboardingService(repository, mcp_connection_refs=mcp_connection_refs), ui)
     corrections = CorrectionHandlers(
-        repository, handlers.orders, handlers.payments, RefundService(repository, connections),
+        repository, handlers.orders, handlers.payments, refunds,
         ReminderService(repository, handlers.payments),
     )
     router = Router()
@@ -321,6 +498,7 @@ def build_dispatcher(
     router.message.register(setup.join, Command("join"))
     router.message.register(setup.catalog, F.document)
     router.message.register(handlers.help, Command("start", "help"))
+    router.message.register(handlers.personal_id, Command("id"))
     router.message.register(handlers.summary, Command("order", "status"))
     router.message.register(handlers.confirm_with_payers, Command("confirm"))
     router.message.register(handlers.my, Command("my"))
@@ -328,6 +506,7 @@ def build_dispatcher(
     router.message.register(handlers.pay, Command("pay"))
     router.message.register(handlers.cancel, Command("cancel"))
     router.message.register(corrections.request, Command("refund"))
+    router.message.register(handlers.refund_cards.pending, Command("refunds"))
     router.message.register(corrections.approve, Command("approve_refund"))
     router.message.register(corrections.refund_status, Command("refund_status"))
     router.message.register(corrections.void, Command("void_invoice"))
@@ -336,6 +515,7 @@ def build_dispatcher(
     router.message.register(corrections.remind, Command("remind"))
     router.message.register(handlers.text, F.text & ~F.text.startswith("/"))
     router.callback_query.register(handlers.order_callback, F.data.startswith("o:"))
+    router.callback_query.register(ui.dispatch, F.data.startswith("u:"))
     router.callback_query.register(handlers.mock_callback, F.data.startswith("m:"))
     router.callback_query.register(setup.confirm, F.data.startswith("s:"))
     router.callback_query.register(corrections.approve_callback, F.data.startswith("f:"))

@@ -51,7 +51,7 @@ async def _save_user(connection: aiosqlite.Connection, member: VerifiedMember) -
     await connection.execute(
         """
         INSERT INTO users (telegram_user_id, display_name) VALUES (?, ?)
-        ON CONFLICT (telegram_user_id) DO NOTHING
+        ON CONFLICT (telegram_user_id) DO UPDATE SET display_name = excluded.display_name
         """,
         (member.actor_id, member.display_name),
     )
@@ -86,6 +86,31 @@ class OnboardingService:
     def __init__(self, repository: Repository, *, mcp_connection_refs: Mapping[int, str] | None = None) -> None:
         self._repository = repository
         self._mcp_connection_refs = dict(mcp_connection_refs or {})
+
+    async def require_setup_owner(self, member: VerifiedMember) -> None:
+        async with self._repository.administrative_transaction(write=False) as connection:
+            await _owner_binding(connection, member)
+
+    async def select_payment_mode(self, member: VerifiedMember, preview_id: UUID, mode: Literal["mock", "mcp"]) -> UUID:
+        if mode not in ("mock", "mcp"):
+            raise InvalidInput("Unsupported payment mode.")
+        reference = self._mcp_connection_refs.get(member.chat_id) if mode == "mcp" else None
+        if mode == "mcp" and not reference:
+            raise ProviderUnavailable("An MCP connection alias has not been configured.")
+        async with self._repository.administrative_transaction() as connection:
+            await _owner_binding(connection, member)
+            draft = await _draft(connection, member)
+            if draft is None or draft["id"] != str(preview_id) or draft["catalog_json"] is None:
+                raise NotFound("This preview is no longer active.")
+            new_id = uuid4()
+            await connection.execute(
+                """
+                UPDATE business_setup_drafts SET id = ?, payment_mode = ?, connection_ref = ?
+                WHERE chat_id = ? AND actor_id = ?
+                """,
+                (str(new_id), mode, reference, member.chat_id, member.actor_id),
+            )
+        return new_id
 
     async def begin(self, member: VerifiedMember, request: SetupRequest) -> SetupDraft:
         name, currency = request.name.strip(), request.currency.strip().upper()

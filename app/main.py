@@ -9,6 +9,7 @@ from urllib.request import getproxies, proxy_bypass
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramAPIError
+from aiogram.types import BotCommand
 from aiogram.utils.token import TokenValidationError, validate_token
 
 from app.ai.agent import IntentExtractor, build_intent_extractor
@@ -69,6 +70,14 @@ async def _poll(settings: Settings, token: str, extractor: IntentExtractor) -> N
     )
     payments = PaymentService(repository, connections)
     async with _telegram_bot(token) as bot:
+        try:
+            await bot.set_my_commands([
+                BotCommand(command=command, description=label)
+                for command, label in (("my", "Моя корзина"), ("pay", "Оплатить"),
+                                       ("status", "Статус заказа"), ("help", "Помощь"))
+            ])
+        except TelegramAPIError:
+            logging.getLogger(__name__).info("Не удалось обновить меню Telegram.")
         workers = (
             asyncio.create_task(_send_reminders(bot, ReminderService(repository, payments))),
             asyncio.create_task(_poll_payment_statuses(PaymentStatusPoller(repository, payments))),

@@ -179,6 +179,18 @@ class OrderService:
             settle, manager=True,
         )
 
+    async def reopen_for_edit(
+        self, ctx: TenantContext, order_id: UUID, *, expected_version: int, key: RequestKey,
+    ) -> OrderDTO:
+        async def reopen(_transaction: UnitOfWork, order: OrderDTO, _role: Role) -> OrderDTO:
+            if order.status != OrderStatus.AWAITING_CONFIRMATION:
+                raise InvalidTransition("Only an order awaiting confirmation can return to editing.")
+            return replace(order, status=OrderStatus.COLLECTING)
+
+        return await self._mutate(
+            ctx, order_id, expected_version, key, "order.reopen", {}, reopen, manager=True,
+        )
+
     async def cancel_unpaid(
         self, ctx: TenantContext, order_id: UUID, *, expected_version: int, key: RequestKey
     ) -> OrderDTO:

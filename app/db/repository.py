@@ -92,6 +92,20 @@ class Repository:
             ) as cursor:
                 return cursor.rowcount == 1
 
+    async def telegram_groups(self, actor_id: int) -> tuple[tuple[int, str], ...]:
+        async with self._connection_transaction(write=False) as connection:
+            rows = await connection.execute_fetchall(
+                """
+                SELECT chats.telegram_chat_id, businesses.name FROM business_chats AS chats
+                JOIN businesses ON businesses.id = chats.business_id
+                JOIN business_members AS members ON members.business_id = chats.business_id
+                WHERE chats.enabled = 1 AND members.enabled = 1 AND members.telegram_user_id = ?
+                ORDER BY businesses.name, chats.telegram_chat_id
+                """,
+                (actor_id,),
+            )
+        return tuple((row["telegram_chat_id"], row["name"]) for row in rows)
+
     def administrative_transaction(self, *, write: bool = True) -> AbstractAsyncContextManager[aiosqlite.Connection]:
         """Open a transaction for trusted setup or cross-tenant maintenance."""
         return self._connection_transaction(write=write)
@@ -156,6 +170,12 @@ class UnitOfWork:
             "SELECT currency FROM businesses WHERE id = ?", (str(self._business_id),)
         )
         return rows[0]["currency"]
+
+    async def get_business_name(self) -> str:
+        rows = await self._connection.execute_fetchall(
+            "SELECT name FROM businesses WHERE id = ?", (str(self._business_id),),
+        )
+        return rows[0]["name"]
 
     async def get_payment_configuration(self) -> tuple[str, str | None]:
         rows = await self._connection.execute_fetchall(
@@ -306,6 +326,18 @@ class UnitOfWork:
         if not rows:
             raise NotFound("Active business member not found.")
         return rows[0]["display_name"]
+
+    async def list_member_names(self) -> dict[int, str]:
+        rows = await self._connection.execute_fetchall(
+            """
+            SELECT users.telegram_user_id, users.display_name FROM business_members AS members
+            JOIN users ON users.telegram_user_id = members.telegram_user_id
+            WHERE members.business_id = ? AND members.enabled = 1
+            ORDER BY users.display_name, users.telegram_user_id
+            """,
+            (str(self._business_id),),
+        )
+        return {row["telegram_user_id"]: row["display_name"] for row in rows}
 
     async def has_active_chat(self, chat_id: int) -> bool:
         rows = await self._connection.execute_fetchall(
