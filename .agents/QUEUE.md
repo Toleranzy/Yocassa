@@ -10,7 +10,7 @@
 | T04 | DONE | T03 | P0 | 3 ч |
 | T05 | DONE | T04 | P0 | 2 ч |
 | T06 | DONE | T05 | P0 | 2 ч |
-| T07 | TODO | T06 | P0 | 3 ч |
+| T07 | DONE | T06 | P0 | 3 ч |
 | T08 | TODO | T07 | P0 | 2 ч |
 | T09 | TODO | T08 | P1 | 2 ч |
 | T10 | TODO | T09 | P1 | 2 ч |
