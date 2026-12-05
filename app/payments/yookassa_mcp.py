@@ -267,9 +267,9 @@ class YooKassaMCPProvider:
 
     @staticmethod
     def _payment_list_tool(tools: dict[str, Tool]) -> Tool | None:
-        if "get_payment" in tools and "get_payments" in tools:
-            return tools["get_payments"]
-        return tools.get("get_payments_list")
+        if "get_payment" not in tools:
+            return None
+        return tools.get("get_payments") or tools.get("get_payments_list")
 
     async def create_payment(
         self, request: CreatePaymentRequest, *, idempotency_key: str,
@@ -351,13 +351,13 @@ class YooKassaMCPProvider:
                 tool = self._payment_list_tool(tools)
                 if tool is None:
                     return Unresolved()
-                return await self._scan_payments(session, tool, reference, tools.get("get_payment"))
+                return await self._scan_payments(session, tool, reference, tools["get_payment"])
         except Exception:
             return Unresolved()
 
     @staticmethod
     async def _scan_payments(
-        session: ClientSession, tool: Tool, reference: UUID, get_payment: Tool | None,
+        session: ClientSession, tool: Tool, reference: UUID, get_payment: Tool,
     ) -> ReconciliationResult:
         properties = tool.inputSchema.get("properties", {})
         cursor_field = next((name for name in ("next_cursor", "cursor") if name in properties), None)
@@ -384,16 +384,11 @@ class YooKassaMCPProvider:
             if cursor is None:
                 if len(matches) != 1:
                     return Unresolved()
-                identifier, item = next(iter(matches.items()))
-                if tool.name == "get_payments":
-                    if get_payment is None:
-                        return Unresolved()
-                    payload = await YooKassaMCPProvider._call_read(session, get_payment, "payment_id", identifier)
-                    payment = _payment(payload, get_payment)
-                    if payment.provider_payment_id != identifier or payment.merchant_reference != reference:
-                        return Unresolved()
-                else:
-                    payment = _payment(item)
+                identifier = next(iter(matches))
+                payload = await YooKassaMCPProvider._call_read(session, get_payment, "payment_id", identifier)
+                payment = _payment(payload, get_payment)
+                if payment.provider_payment_id != identifier or payment.merchant_reference != reference:
+                    return Unresolved()
                 return Found(payment)
             if not isinstance(cursor, str) or cursor in seen:
                 return Unresolved()

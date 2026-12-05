@@ -27,6 +27,7 @@ from app.payments.base import (
     ReceiptLine,
 )
 from app.payments.connections import PaymentConnections, select_provider
+from app.payments.mock import MockPaymentProvider
 
 
 _ISSUE_OPERATION = "payment.issue"
@@ -222,6 +223,22 @@ class PaymentService:
                 return _visible_payment(payment, ctx.actor_id)
             return await self._submit(ctx, payment_id)
 
+        await self._reconcile_observation(ctx.business_id, record)
+        return await self.get_payment(ctx, payment_id)
+
+    async def reconcile_mcp_payment(self, business_id: UUID, payment_id: UUID) -> None:
+        """Poll an existing MCP attempt from the internal worker without submitting it."""
+        async with self._repository.transaction(business_id, write=False) as transaction:
+            record = await transaction.payments.get(payment_id)
+        if (
+            record.payment.mode == "mcp"
+            and record.payment.status in (PaymentStatus.CREATING, PaymentStatus.PENDING)
+            and record.attempt_state in ("in_flight", "unknown", "resolved")
+        ):
+            await self._reconcile_observation(business_id, record)
+
+    async def _reconcile_observation(self, business_id: UUID, record: PaymentRecord) -> None:
+        payment = record.payment
         provider = self._provider_for(record)
         try:
             async with asyncio.timeout(self._timeout):
@@ -237,12 +254,26 @@ class PaymentService:
         except (TimeoutError, ProviderUnavailable) as error:
             raise OutcomeUnknown("The provider could not verify this invoice.") from error
         if isinstance(result, DefinitelyAbsent) and payment.status == PaymentStatus.CREATING:
-            await self._reject(ctx.business_id, payment_id)
+            await self._reject(business_id, payment.id)
         elif isinstance(result, Found) and isinstance(result.result, ProviderPayment):
-            await self._record_observation(ctx.business_id, payment_id, result.result)
+            await self._record_observation(business_id, payment.id, result.result)
         else:
             raise OutcomeUnknown("The invoice still requires reconciliation.")
-        return await self.get_payment(ctx, payment_id)
+
+    async def simulate_mock_payment(self, ctx: TenantContext, payment_id: UUID) -> PaymentDTO:
+        async with self._repository.transaction(ctx.business_id, write=False) as transaction:
+            record = await _read_payment(transaction, ctx, payment_id, payer_only=True)
+        if record.payment.mode != "mock":
+            raise Forbidden("Only mock payments can be simulated.")
+        if record.payment.status == PaymentStatus.PENDING and record.payment.provider_payment_id:
+            provider = self._provider_for(record)
+            if not isinstance(provider, MockPaymentProvider):
+                raise ProviderUnavailable("The simulated payment provider is unavailable.")
+            try:
+                provider.set_status(record.payment.provider_payment_id, PaymentStatus.SUCCEEDED)
+            except KeyError:
+                raise OutcomeUnknown("The mock invoice could not be restored.") from None
+        return await self.refresh_payment(ctx, payment_id)
 
     async def cancel_invoice(self, ctx: TenantContext, payment_id: UUID) -> PaymentDTO:
         async with self._repository.transaction(ctx.business_id, write=False) as transaction:
@@ -274,7 +305,10 @@ class PaymentService:
         return await self.get_payment(ctx, payment_id)
 
     def _provider_for(self, record: PaymentRecord) -> PaymentProvider:
-        return select_provider(self._provider, record.payment.mode, record.connection_ref)
+        provider = select_provider(self._provider, record.payment.mode, record.connection_ref)
+        if isinstance(provider, MockPaymentProvider):
+            provider.restore_payment(record.payment)
+        return provider
 
     async def _submit(self, ctx: TenantContext, payment_id: UUID) -> PaymentDTO:
         async with self._repository.transaction(ctx.business_id) as transaction:

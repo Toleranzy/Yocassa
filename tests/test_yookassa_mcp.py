@@ -1,6 +1,8 @@
 """Synthetic MCP schemas and responses. No YooKassa requests leave the process."""
 
+import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 import httpx
@@ -279,8 +281,9 @@ async def test_live_reconciliation_uses_next_cursor_and_verifies_the_match(looku
 @pytest.mark.asyncio
 async def test_reconciliation_matches_reference_on_later_page_and_absence_stays_unknown():
     def respond(name, arguments):
-        assert name == "get_payments_list"
-        if "cursor" not in arguments:
+        if name == "get_payment":
+            data = payment(status="pending")
+        elif "cursor" not in arguments:
             data = {"items": [payment(reference=UUID(int=18), identifier="other")], "next_cursor": "next"}
         else:
             data = {"items": [payment(status="succeeded", link=False)]}
@@ -288,12 +291,24 @@ async def test_reconciliation_matches_reference_on_later_page_and_absence_stays_
 
     server = SyntheticServer(response=respond)
     result = await server.provider().reconcile(FinancialOperation.CREATE_PAYMENT, idempotency_key=KEY)
-    assert isinstance(result, Found) and result.result.merchant_reference == REFERENCE
+    assert isinstance(result, Found) and result.result.status == PaymentStatus.PENDING
     unknown = await server.provider().reconcile(
         FinancialOperation.CREATE_PAYMENT, idempotency_key=f"invoice:{UUID(int=19)}",
     )
     assert isinstance(unknown, Unresolved)
-    assert all(name == "get_payments_list" for name, _ in server.calls)
+    assert [name for name, _ in server.calls] == [
+        "get_payments_list", "get_payments_list", "get_payment", "get_payments_list", "get_payments_list",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("list_tool", [LIST_TOOL, LIVE_LIST_TOOL])
+async def test_payment_listing_alone_cannot_reconcile(list_tool):
+    server = SyntheticServer(tools=[list_tool])
+    provider = server.provider()
+    assert PaymentCapability.RECONCILE_PAYMENT not in await provider.capabilities()
+    assert isinstance(await provider.reconcile(FinancialOperation.CREATE_PAYMENT, idempotency_key=KEY), Unresolved)
+    assert not server.calls
 
 
 @pytest.mark.asyncio
@@ -322,7 +337,8 @@ def test_server_side_credentials_are_routed_only_by_configured_alias(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_payment_service_applies_only_the_mcp_connection_for_this_business(tmp_path):
+@pytest.mark.parametrize("lost_response", [False, True])
+async def test_polling_reconciles_only_mcp_without_reminders(tmp_path, lost_response):
     import aiosqlite
 
     from pathlib import Path
@@ -335,6 +351,7 @@ async def test_payment_service_applies_only_the_mcp_connection_for_this_business
     from app.orders.commands import AddItem
     from app.orders.service import OrderService
     from app.payments.connections import PaymentConnections
+    from app.payments.polling import PaymentStatusPoller
     from app.payments.service import PaymentService
 
     path = tmp_path / "routing.sqlite3"
@@ -352,22 +369,26 @@ async def test_payment_service_applies_only_the_mcp_connection_for_this_business
 
     orders = OrderService(repository)
     first_request = {}
+    paid = False
 
     def respond(name, args):
         if name == "create_payment":
             first_request.update(args)
-        paid = name == "get_payment"
+            if lost_response:
+                return {"isError": True, "content": []}
         response = {
             "id": "routing-payment", "description": first_request["description"], "amount": first_request["amount"],
             "status": "succeeded" if paid else "pending",
             "paid": paid,
             "confirmation": {"confirmation_url": "https://yookassa.ru/checkout/fixture"},
         }
-        return {"content": [], "structuredContent": response}
+        result = {"items": [response]} if name == "get_payments_list" else response
+        return {"content": [], "structuredContent": result}
 
     server = SyntheticServer(response=respond)
     mock = MockPaymentProvider()
     payments = PaymentService(repository, PaymentConnections(mock, {"fixture": server.provider()}))
+    invoices = {}
     for ctx, mode in ((first, "mcp"), (second, "mock")):
         latte, = await CatalogService(repository).search(ctx, "L001")
         order = await orders.create(ctx, key=RequestKey("create"))
@@ -377,15 +398,38 @@ async def test_payment_service_applies_only_the_mcp_connection_for_this_business
         order = await orders.request_confirmation(ctx, order.id, expected_version=2, key=RequestKey("ready"))
         order = await orders.confirm(ctx, order.id, expected_version=3, key=RequestKey("confirm"))
         allocation, = await orders.allocations(ctx, order.id)
-        invoice = await payments.issue_invoice(
-            ctx, order.id, (allocation.id,), expected_version=4, key=RequestKey("pay")
+        async def issue():
+            return await payments.issue_invoice(
+                ctx, order.id, (allocation.id,), expected_version=4, key=RequestKey("pay")
+            )
+
+        if mode == "mcp" and lost_response:
+            with pytest.raises(OutcomeUnknown):
+                await issue()
+        invoice = await issue()
+        assert invoice.mode == mode
+        assert invoice.status == (
+            PaymentStatus.CREATING if mode == "mcp" and lost_response else PaymentStatus.PENDING
         )
-        assert invoice.mode == mode and invoice.status == PaymentStatus.PENDING
-        if mode == "mcp":
-            assert invoice.provider_payment_id == "routing-payment"
-            settled = await payments.refresh_payment(ctx, invoice.id)
-            assert settled.status == PaymentStatus.SUCCEEDED and settled.confirmation_url is None
-            assert (await orders.get(ctx, order.id)).status == OrderStatus.PAID
-        else:
-            assert invoice.provider_payment_id.startswith("mock_")
-    assert [name for name, _ in server.calls] == ["create_payment", "get_payment"]
+        invoices[mode] = invoice
+
+    now = datetime.now(timezone.utc)
+    poller = PaymentStatusPoller(repository, payments)
+    await asyncio.gather(poller.run_once(now=now), poller.run_once(now=now))
+    assert (await payments.get_payment(first, invoices["mcp"].id)).status == PaymentStatus.PENDING
+    calls = len(server.calls)
+    paid = True
+    restarted = PaymentStatusPoller(repository, payments)
+    await restarted.run_once(now=now + timedelta(minutes=4))
+    assert len(server.calls) == calls
+    await restarted.run_once(now=now + timedelta(minutes=5))
+
+    settled = await payments.get_payment(first, invoices["mcp"].id)
+    assert settled.status == PaymentStatus.SUCCEEDED and settled.confirmation_url is None
+    assert (await orders.get(first, settled.order_id)).status == OrderStatus.PAID
+    assert (await payments.get_payment(second, invoices["mock"].id)).status == PaymentStatus.PENDING
+    assert (await orders.get(second, invoices["mock"].order_id)).status == OrderStatus.CONFIRMED
+    assert [name for name, _ in server.calls] == (
+        ["create_payment", "get_payments_list", "get_payment", "get_payment"]
+        if lost_response else ["create_payment", "get_payment", "get_payment"]
+    )

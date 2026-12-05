@@ -19,6 +19,7 @@ from app.db.repository import Repository
 from app.payments.mock import MockPaymentProvider
 from app.payments.base import ProviderUnavailable
 from app.payments.connections import build_payment_connections
+from app.payments.polling import PaymentStatusPoller
 from app.payments.reminders import ReminderService
 from app.payments.service import PaymentService
 
@@ -48,6 +49,15 @@ async def _send_reminders(bot: Bot, reminders: ReminderService) -> None:
         await asyncio.sleep(60)
 
 
+async def _poll_payment_statuses(poller: PaymentStatusPoller) -> None:
+    while True:
+        try:
+            await poller.run_once()
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning("Хранилище статусов платежей временно недоступно.")
+        await asyncio.sleep(60)
+
+
 async def _poll(settings: Settings, token: str, extractor: IntentExtractor) -> None:
     repository = Repository(settings.database_path)
     await repository.initialize()
@@ -57,18 +67,22 @@ async def _poll(settings: Settings, token: str, extractor: IntentExtractor) -> N
         repository, extractor, provider,
         mcp_connection_refs=settings.mcp_connection_refs, connections=connections,
     )
+    payments = PaymentService(repository, connections)
     async with _telegram_bot(token) as bot:
-        worker = asyncio.create_task(
-            _send_reminders(bot, ReminderService(repository, PaymentService(repository, connections)))
+        workers = (
+            asyncio.create_task(_send_reminders(bot, ReminderService(repository, payments))),
+            asyncio.create_task(_poll_payment_statuses(PaymentStatusPoller(repository, payments))),
         )
         try:
             await dispatcher.start_polling(
                 bot, allowed_updates=dispatcher.resolve_used_update_types(), handle_as_tasks=False, close_bot_session=False,
             )
         finally:
-            worker.cancel()
-            with suppress(asyncio.CancelledError):
-                await worker
+            for worker in workers:
+                worker.cancel()
+            for worker in workers:
+                with suppress(asyncio.CancelledError):
+                    await worker
 
 
 def main() -> int:

@@ -18,6 +18,7 @@ from app.payments.base import (
     RefundDTO, RefundProvider, RefundSplit, RefundStatus,
 )
 from app.payments.connections import PaymentConnections, select_provider
+from app.payments.mock import MockPaymentProvider
 from app.payments.service import apply_order_payment_status
 
 
@@ -124,6 +125,8 @@ class RefundService:
         if payment.payment.provider_payment_id is None:
             raise ProviderUnavailable("The original payment connection is unavailable.")
         provider = select_provider(self._provider, payment.payment.mode, payment.connection_ref)
+        if isinstance(provider, MockPaymentProvider):
+            provider.restore_payment(payment.payment)
         return cast(RefundProvider, provider), payment.payment.provider_payment_id
 
     async def approve_refund(self, ctx: TenantContext, refund_id: UUID, *, key: RequestKey) -> RefundDTO:

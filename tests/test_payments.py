@@ -488,7 +488,7 @@ async def test_concurrent_refunds_reserve_balance_and_reconcile_without_resubmis
 
 
 @pytest.mark.asyncio
-async def test_cancel_invoice_then_create_linked_revision_with_immutable_history(checkout):
+async def test_cancel_restarted_mock_invoice_then_create_linked_revision_with_immutable_history(checkout):
     path, repository, orders = checkout
     order, allocations = await confirmed_order(orders)
     payments = PaymentService(repository, MockPaymentProvider())
@@ -499,6 +499,7 @@ async def test_cancel_invoice_then_create_linked_revision_with_immutable_history
     fresh = await orders.get(OWNER, order.id)
     with pytest.raises(InvalidTransition):
         await orders.cancel_after_correction(OWNER, order.id, expected_version=fresh.version, key=RequestKey("too-soon"))
+    payments = PaymentService(Repository(path), MockPaymentProvider())
     with pytest.raises(Forbidden):
         await payments.cancel_invoice(ALICE, invoice.id)
     assert (await payments.cancel_invoice(OWNER, invoice.id)).status == PaymentStatus.CANCELED

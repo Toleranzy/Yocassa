@@ -30,6 +30,7 @@ from app.db.refunds import RefundStore
 
 _MIGRATIONS = (
     "schema.sql", "catalog_imports.sql", "telegram_updates.sql", "business_setup.sql", "refunds_reminders.sql",
+    "payment_polling.sql",
 )
 
 
