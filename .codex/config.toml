@@ -1,0 +1,6 @@
+# Project config; do not overwrite existing settings without merging.
+# Model is deliberately inherited from each user's session.
+model_reasoning_effort = "medium"
+
+[agents]
+max_concurrent_threads_per_session = 2
