@@ -8,7 +8,7 @@
 | T02 | DONE | T01 | P0 | 2 ч |
 | T03 | DONE | T02 | P0 | 1.5 ч |
 | T04 | DONE | T03 | P0 | 3 ч |
-| T05 | TODO | T04 | P0 | 2 ч |
+| T05 | DONE | T04 | P0 | 2 ч |
 | T06 | TODO | T05 | P0 | 2 ч |
 | T07 | TODO | T06 | P0 | 3 ч |
 | T08 | TODO | T07 | P0 | 2 ч |

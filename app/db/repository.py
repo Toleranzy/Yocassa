@@ -24,6 +24,7 @@ from app.db.models import (
     ParticipantStatus,
     Role,
 )
+from app.db.payments import PaymentStore
 
 
 _MIGRATIONS = ("schema.sql", "catalog_imports.sql")
@@ -95,6 +96,7 @@ class UnitOfWork:
     def __init__(self, connection: aiosqlite.Connection, business_id: UUID) -> None:
         self._connection = connection
         self._business_id = business_id
+        self.payments = PaymentStore(connection, business_id)
 
     async def get_business_currency(self) -> str:
         rows = await self._connection.execute_fetchall(
