@@ -32,9 +32,10 @@ _GROUPS = {ChatType.GROUP, ChatType.SUPERGROUP}
 _HELP = (
     "В группе напишите «добавь 2 Латте», «измени Латте на 3» или «убери Латте».\n"
     "/order — заказ и подтверждение, /status — состояние заказа, /cancel — отмена.\n"
+    "/confirm — подтверждение с оплатой за другого участника для менеджера.\n"
     "/setup — настройка бизнеса администратором, /join — участие в заказах группы.\n"
     "/remind — напоминания, /refund — запрос возврата в личном чате.\n"
-    "В личном чате: /my — ваша доля, /pay — тестовый счёт. "
+    "В личном чате: /my — ваша доля, /pay — счёт. "
     "Если доступно несколько групп, укажите её ID после команды."
 )
 
@@ -117,7 +118,9 @@ class TelegramBot:
         return value
 
     async def help(self, message: Message) -> None:
-        await message.answer(_HELP)
+        actor_id = self.actor(message)
+        personal = f"\nВаш ID для назначения плательщика: {actor_id}." if message.chat.type == ChatType.PRIVATE else ""
+        await message.answer(_HELP + personal)
 
     async def summary(self, message: Message, command: CommandObject) -> None:
         if message.chat.type not in _GROUPS:
@@ -137,6 +140,41 @@ class TelegramBot:
         ctx = await self.context(message, self.actor(message), self.selected_group(command))
         order = await self.orders.get_current_or_latest(ctx)
         await message.answer(my_share(order, ctx.actor_id) if order else "Заказов пока нет.")
+
+    async def confirm_with_payers(self, message: Message, command: CommandObject, request_prefix: str) -> None:
+        if message.chat.type not in _GROUPS:
+            raise Forbidden("Order confirmation requires its group.")
+        ctx = await self.context(message, self.actor(message))
+        if await self.role(ctx) not in (Role.OWNER, Role.MANAGER):
+            raise Forbidden("Order confirmation requires a manager.")
+        if not command.args:
+            order = await self.orders.get_active(ctx)
+            if order is None or order.status != OrderStatus.AWAITING_CONFIRMATION:
+                await message.answer("Сначала отправьте заказ на подтверждение через /order.")
+                return
+            await message.answer(
+                f"/confirm {order.id} {order.version} ID_участника:ID_плательщика\n"
+                "Укажите одну или несколько пар через пробел. Свой ID участники видят в личном /start."
+            )
+            return
+
+        try:
+            raw_id, raw_version, *pairs = command.args.split()
+            order_id = UUID(raw_id)
+            version = int(raw_version)
+            assignments = [tuple(map(int, pair.split(":"))) for pair in pairs]
+            payers = dict(assignments)
+        except ValueError as error:
+            raise InvalidInput("Provide the order ID, version and beneficiary:payer pairs.") from error
+        if not payers or len(payers) != len(pairs) or any(
+            not 0 < user_id < 2**63 for assignment in assignments for user_id in assignment
+        ):
+            raise InvalidInput("Use distinct beneficiaries and valid Telegram user IDs.")
+        order = await self.orders.confirm(
+            ctx, order_id, expected_version=version, key=RequestKey(request_prefix + ":confirm"),
+            payer_by_beneficiary=payers,
+        )
+        await self.send_summary(message, ctx, order, actions=False)
 
     async def pay(self, message: Message, command: CommandObject, request_prefix: str) -> None:
         if message.chat.type != ChatType.PRIVATE:
@@ -266,6 +304,7 @@ def build_dispatcher(
     router.message.register(setup.catalog, F.document)
     router.message.register(handlers.help, Command("start", "help"))
     router.message.register(handlers.summary, Command("order", "status"))
+    router.message.register(handlers.confirm_with_payers, Command("confirm"))
     router.message.register(handlers.my, Command("my"))
     router.message.register(handlers.pay, Command("pay"))
     router.message.register(handlers.cancel, Command("cancel"))

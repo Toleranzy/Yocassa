@@ -3,7 +3,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from app.config import Settings
+from app.main import _telegram_bot
 
 
 def test_runtime_dependencies_import():
@@ -14,6 +17,15 @@ def test_runtime_dependencies_import():
     assert callable(aiogram.Dispatcher)
     assert callable(aiosqlite.connect)
     assert callable(mcp.ClientSession)
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+def test_telegram_session_uses_https_proxy_unless_bypassed(monkeypatch, bypass):
+    proxy = "http://proxy.test:8080"
+    monkeypatch.setattr("app.main.getproxies", lambda: {"https": proxy})
+    monkeypatch.setattr("app.main.proxy_bypass", lambda host: bypass and host == "api.telegram.org")
+    bot = _telegram_bot("123456:fixture")
+    assert bot.session.proxy == (None if bypass else proxy)
 
 
 def test_settings_prefer_environment_over_dotenv(tmp_path, monkeypatch):

@@ -46,6 +46,17 @@ CREATE_TOOL = tool(
 GET_TOOL = tool("get_payment", {"payment_id": STRING}, ["payment_id"])
 LIST_TOOL = tool("get_payments_list", {"limit": {"type": "integer"}, "cursor": STRING}, [])
 REFUND_STATUS_TOOL = tool("get_refund", {"refund_id": STRING}, ["refund_id"])
+LIVE_PAYMENT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "id": STRING, "description": STRING, "status": STRING, "created_at": STRING,
+        "amount": {"type": "object"}, "confirmation_url": STRING,
+    },
+    "required": ["id", "amount", "created_at", "status"],
+}
+LIVE_CREATE_TOOL = {**CREATE_TOOL, "outputSchema": LIVE_PAYMENT_SCHEMA}
+LIVE_GET_TOOL = {**tool("get_payment", {"id": STRING}, ["id"]), "outputSchema": LIVE_PAYMENT_SCHEMA}
+LIVE_LIST_TOOL = tool("get_payments", {"limit": {"type": "integer"}, "next_cursor": STRING}, [])
 
 
 def request(amount=Money(12345, "RUB")):
@@ -59,6 +70,16 @@ def payment(*, status="pending", value="123.45", reference=REFERENCE, identifier
         "status": status, "paid": status == "succeeded", "amount": {"value": value, "currency": "RUB"},
         "confirmation": {"confirmation_url": "https://yookassa.ru/checkout/fixture"} if link else None,
     }
+
+
+def live_payment(*, status="pending", reference=REFERENCE, identifier="fixture-payment"):
+    result = payment(status=status, reference=reference, identifier=identifier)
+    result["created_at"] = "2026-01-02T03:04:05Z"
+    confirmation_url = result.pop("confirmation")["confirmation_url"]
+    if status == "pending":
+        result["confirmation_url"] = confirmation_url
+    del result["paid"]
+    return result
 
 
 class SyntheticServer:
@@ -204,6 +225,55 @@ async def test_lookup_rejects_success_without_a_boolean_paid_confirmation(paid):
 
     with pytest.raises(ProviderUnavailable):
         await server.provider().get_payment("fixture-payment")
+
+
+@pytest.mark.asyncio
+async def test_live_schema_uses_flat_confirmation_and_authoritative_status():
+    def respond(name, arguments):
+        if name == "get_payment":
+            assert arguments == {"id": "fixture-payment"}
+        result = live_payment(status="succeeded" if name == "get_payment" else "pending")
+        return {"content": [], "structuredContent": result}
+
+    server = SyntheticServer(tools=[LIVE_CREATE_TOOL, LIVE_GET_TOOL], response=respond)
+    provider = server.provider()
+    invoice = await provider.create_payment(request(), idempotency_key=KEY)
+    assert invoice.confirmation_url == "https://yookassa.ru/checkout/fixture"
+    assert (await provider.get_payment(invoice.provider_payment_id)).status == PaymentStatus.SUCCEEDED
+
+    server.response = lambda name, args: {
+        "content": [], "structuredContent": {**live_payment(status="succeeded"), "paid": False},
+    }
+    with pytest.raises(ProviderUnavailable):
+        await provider.get_payment(invoice.provider_payment_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup_reference", [REFERENCE, UUID(int=18)])
+async def test_live_reconciliation_uses_next_cursor_and_verifies_the_match(lookup_reference):
+    def respond(name, arguments):
+        if name == "get_payment":
+            result = live_payment(status="pending", reference=lookup_reference)
+        elif "next_cursor" not in arguments:
+            result = {"items": [], "next_cursor": "next"}
+        else:
+            assert arguments["next_cursor"] == "next"
+            result = {"items": [live_payment(status="succeeded")]}
+        return {"content": [], "structuredContent": result}
+
+    server = SyntheticServer(tools=[LIVE_LIST_TOOL, LIVE_GET_TOOL], response=respond)
+    provider = server.provider()
+    assert PaymentCapability.RECONCILE_PAYMENT in await provider.capabilities()
+    result = await provider.reconcile(FinancialOperation.CREATE_PAYMENT, idempotency_key=KEY)
+    if lookup_reference == REFERENCE:
+        assert isinstance(result, Found) and result.result.status == PaymentStatus.PENDING
+    else:
+        assert isinstance(result, Unresolved)
+    assert server.calls == [
+        ("get_payments", {"limit": 50}),
+        ("get_payments", {"limit": 50, "next_cursor": "next"}),
+        ("get_payment", {"id": "fixture-payment"}),
+    ]
 
 
 @pytest.mark.asyncio

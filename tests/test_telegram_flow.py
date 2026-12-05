@@ -17,7 +17,7 @@ from app.ai.agent import IntentExtractor
 from app.ai.mock import MockIntentProvider
 from app.bot.demo import seed_demo
 from app.bot.dispatcher import build_dispatcher
-from app.contracts import Conflict, NotFound, RequestKey
+from app.contracts import Conflict, NotFound
 from app.db.models import Money, OrderStatus
 from app.db.repository import Repository
 from app.orders.service import OrderService
@@ -239,10 +239,17 @@ async def test_two_business_mock_demo_through_corrections_and_refund(telegram):
     await say(OWNER, GROUP, "добавь 1 Латте")
     await press(OWNER, GROUP, await say(OWNER, GROUP, "/order"))
     cafe_draft = await orders.get_active(cafe)
-    cafe_order = await orders.confirm(
-        cafe, cafe_draft.id, expected_version=cafe_draft.version,
-        key=RequestKey("demo-pay-for-colleague"), payer_by_beneficiary={ALICE.id: OWNER.id},
-    )
+    assert str(ALICE.id) in (await say(ALICE, ALICE.id, "/start")).text
+    preview = await say(OWNER, GROUP, "/confirm")
+    assert f"/confirm {cafe_draft.id} {cafe_draft.version}" in preview.text
+    confirmation = f"/confirm {cafe_draft.id} {cafe_draft.version} {ALICE.id}:{OWNER.id}"
+    assert "нет прав" in (await say(ALICE, GROUP, confirmation)).text
+    assert "не найдены" in (await say(OTHER, OTHER_GROUP, confirmation)).text
+    assert "Проверьте параметры" in (await say(OWNER, GROUP, f"{confirmation} {ALICE.id}:{OTHER.id}")).text
+    stale = f"/confirm {cafe_draft.id} {cafe_draft.version - 1} {ALICE.id}:{OWNER.id}"
+    assert "Данные изменились" in (await say(OWNER, GROUP, stale)).text
+    assert "Подтверждён" in (await say(OWNER, GROUP, confirmation)).text
+    cafe_order = await orders.get_active(cafe)
     cafe_shares = {share.beneficiary_id: share for share in await orders.allocations(cafe, cafe_order.id)}
     assert cafe_shares[ALICE.id].payer_id == OWNER.id
     assert "нет назначенных долей" in (await say(ALICE, ALICE.id, f"/pay {GROUP}")).text

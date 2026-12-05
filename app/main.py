@@ -4,8 +4,10 @@ import logging
 import sqlite3
 import sys
 from contextlib import suppress
+from urllib.request import getproxies, proxy_bypass
 
 from aiogram import Bot
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramAPIError
 from aiogram.utils.token import TokenValidationError, validate_token
 
@@ -19,6 +21,16 @@ from app.payments.base import ProviderUnavailable
 from app.payments.connections import build_payment_connections
 from app.payments.reminders import ReminderService
 from app.payments.service import PaymentService
+
+
+def _telegram_bot(token: str) -> Bot:
+    proxy = None if proxy_bypass("api.telegram.org") else getproxies().get("https")
+    return Bot(token, session=AiohttpSession(proxy=proxy))
+
+
+async def _check_telegram(token: str) -> None:
+    async with _telegram_bot(token) as bot:
+        await bot.get_me(request_timeout=15)
 
 
 async def _send_reminders(bot: Bot, reminders: ReminderService) -> None:
@@ -45,7 +57,7 @@ async def _poll(settings: Settings, token: str, extractor: IntentExtractor) -> N
         repository, extractor, provider,
         mcp_connection_refs=settings.mcp_connection_refs, connections=connections,
     )
-    async with Bot(token) as bot:
+    async with _telegram_bot(token) as bot:
         worker = asyncio.create_task(
             _send_reminders(bot, ReminderService(repository, PaymentService(repository, connections)))
         )
@@ -63,23 +75,28 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Yocassa Telegram agent")
     commands = parser.add_mutually_exclusive_group()
     commands.add_argument("--poll", action="store_true", help="start Telegram polling")
+    commands.add_argument("--check-telegram", action="store_true", help="verify the Telegram bot token")
     commands.add_argument("--check-mcp", metavar="ALIAS", help="list MCP capabilities without making payments")
     args = parser.parse_args()
     try:
         settings = Settings()
-        extractor = build_intent_extractor(settings)
         if args.check_mcp:
             connections = build_payment_connections(settings, MockPaymentProvider())
             capabilities = asyncio.run(connections.get("mcp", args.check_mcp).capabilities())
             print("Возможности ЮKassa MCP:", ", ".join(sorted(capabilities)) or "нет совместимых инструментов")
             return 0
-        if args.poll:
+        if args.poll or args.check_telegram:
             if settings.telegram_bot_token is None:
-                raise InvalidInput("Polling requires YOCASSA_TELEGRAM_BOT_TOKEN.")
+                raise InvalidInput("Telegram requires YOCASSA_TELEGRAM_BOT_TOKEN.")
             token = settings.telegram_bot_token.get_secret_value()
             validate_token(token)
-            asyncio.run(_poll(settings, token, extractor))
+            if args.check_telegram:
+                asyncio.run(_check_telegram(token))
+                print("Telegram getMe: OK")
+                return 0
+            asyncio.run(_poll(settings, token, build_intent_extractor(settings)))
             return 0
+        build_intent_extractor(settings)
     except (InvalidInput, TokenValidationError, ValueError, OSError):
         print("Ошибка конфигурации Yocassa. Проверьте .env и переменные YOCASSA_.", file=sys.stderr)
         return 2
