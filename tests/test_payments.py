@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 import aiosqlite
@@ -11,8 +12,10 @@ from app.db.models import Money, OrderStatus, ParticipantStatus
 from app.db.repository import Repository
 from app.orders.commands import AddItem, ChangeItem
 from app.orders.service import OrderService
-from app.payments.base import OutcomeUnknown, PaymentStatus, ProviderUnavailable
+from app.payments.base import OutcomeUnknown, PaymentStatus, ProviderUnavailable, RefundSplit, RefundStatus
 from app.payments.mock import MockPaymentProvider
+from app.payments.refunds import RefundService
+from app.payments.reminders import ReminderService
 from app.payments.service import PaymentService
 
 
@@ -378,3 +381,177 @@ async def test_late_pending_observation_cannot_regress_succeeded_payment(checkou
         late = await delayed
     assert late == succeeded and late.status == PaymentStatus.SUCCEEDED
     assert (await orders.get(OWNER, order.id)).status == OrderStatus.PAID
+
+
+@pytest.mark.asyncio
+async def test_partial_refund_requires_confirmation_and_preserves_original_payer(checkout):
+    _, repository, orders = checkout
+    order, allocations = await confirmed_order(orders, one_payer=True)
+    provider = MockPaymentProvider(outcome="succeeded")
+    payments = PaymentService(repository, provider)
+    refunds = RefundService(repository, provider)
+    invoice = await payments.issue_invoice(
+        BOB, order.id, tuple(allocations.values()), expected_version=order.version, key=RequestKey("combined-refund"),
+    )
+    split = RefundSplit(allocations[ALICE.actor_id], Money(1000, "RUB"))
+    request_key = RequestKey("alice-return")
+    request = await refunds.request_refund(ALICE, invoice.id, (split,), reason="Возврат части заказа", key=request_key)
+    assert request.status == RefundStatus.AWAITING_APPROVAL
+    assert await refunds.request_refund(
+        ALICE, invoice.id, (split,), reason="Возврат части заказа", key=request_key,
+    ) == request
+    with pytest.raises(Forbidden):
+        await refunds.approve_refund(ALICE, request.id, key=RequestKey("not-manager"))
+    with pytest.raises(NotFound):
+        await refunds.approve_refund(OTHER_CHAT, request.id, key=RequestKey("wrong-chat"))
+    with pytest.raises(Forbidden):
+        await refunds.request_refund(
+            ALICE, invoice.id, (RefundSplit(allocations[BOB.actor_id], Money(1, "RUB")),),
+            reason="Чужая доля", key=RequestKey("other-share"),
+        )
+
+    approved = await refunds.approve_refund(OWNER, request.id, key=RequestKey("approved"))
+    assert approved.status == RefundStatus.SUCCEEDED and approved.approved_by == OWNER.actor_id
+    assert await refunds.approve_refund(OWNER, request.id, key=RequestKey("another-click")) == approved
+    result = await provider.get_refund(approved.provider_refund_id)
+    assert result.provider_payment_id == invoice.provider_payment_id
+    changed = await payments.get_payment(BOB, invoice.id)
+    assert changed.status == PaymentStatus.PARTIALLY_REFUNDED and changed.payer_id == BOB.actor_id
+    assert changed.amount == invoice.amount
+    current = await orders.get(OWNER, order.id)
+    assert participant_statuses(current) == {ALICE.actor_id: ParticipantStatus.PARTIALLY_REFUNDED, BOB.actor_id: ParticipantStatus.PAID}
+    with pytest.raises(Conflict):
+        await refunds.request_refund(
+            ALICE, invoice.id, (RefundSplit(allocations[ALICE.actor_id], Money(1599, "RUB")),),
+            reason="Сверх остатка", key=RequestKey("overspend"),
+        )
+
+    remaining = await refunds.request_refund(
+        BOB, invoice.id,
+        (RefundSplit(allocations[ALICE.actor_id], Money(1598, "RUB")),
+         RefundSplit(allocations[BOB.actor_id], Money(1299, "RUB"))),
+        reason="Отмена оплаченного заказа", key=RequestKey("rest"),
+    )
+    await refunds.approve_refund(OWNER, remaining.id, key=RequestKey("approve-rest"))
+    assert (await payments.get_payment(BOB, invoice.id)).status == PaymentStatus.REFUNDED
+    updated = await orders.get(OWNER, order.id)
+    assert set(participant_statuses(updated).values()) == {ParticipantStatus.REFUNDED}
+    closed = await orders.cancel_after_correction(
+        OWNER, order.id, expected_version=updated.version, key=RequestKey("close-paid"),
+    )
+    assert closed.status == OrderStatus.CANCELLED
+    assert set(participant_statuses(closed).values()) == {ParticipantStatus.REFUNDED}
+
+
+class LostRefundResponse(MockPaymentProvider):
+    def __init__(self):
+        super().__init__(outcome="succeeded", refund_outcome="pending")
+        self.refund_calls = 0
+
+    async def refund(self, request, *, idempotency_key):
+        self.refund_calls += 1
+        await super().refund(request, idempotency_key=idempotency_key)
+        raise TimeoutError("simulated lost refund response")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_refunds_reserve_balance_and_reconcile_without_resubmission(checkout):
+    _, repository, orders = checkout
+    order, allocations = await confirmed_order(orders)
+    provider = LostRefundResponse()
+    payments = PaymentService(repository, provider)
+    refunds = RefundService(repository, provider)
+    allocation = allocations[ALICE.actor_id]
+    payment = await payments.issue_invoice(
+        ALICE, order.id, (allocation,), expected_version=order.version, key=RequestKey("settled-for-refund"),
+    )
+    split = RefundSplit(allocation, Money(2000, "RUB"))
+    requests = [
+        await refunds.request_refund(ALICE, payment.id, (split,), reason="Возврат", key=RequestKey(f"req-{i}"))
+        for i in range(2)
+    ]
+    results = await asyncio.gather(
+        *(refunds.approve_refund(OWNER, refund.id, key=RequestKey(f"ap-{i}")) for i, refund in enumerate(requests)),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(result, OutcomeUnknown) for result in results) == 1
+    assert sum(isinstance(result, Conflict) for result in results) == 1
+    winner = requests[next(i for i, result in enumerate(results) if isinstance(result, OutcomeUnknown))]
+    assert (await refunds.get_refund(ALICE, winner.id)).status == RefundStatus.SUBMITTING
+    assert participant_statuses(await orders.get(ALICE, order.id))[ALICE.actor_id] == ParticipantStatus.REFUND_PENDING
+    pending = await refunds.refresh_refund(ALICE, winner.id)
+    assert pending.status == RefundStatus.PENDING
+    provider.set_refund_status(pending.provider_refund_id, RefundStatus.FAILED)
+    assert (await refunds.refresh_refund(ALICE, winner.id)).status == RefundStatus.FAILED
+    assert participant_statuses(await orders.get(ALICE, order.id))[ALICE.actor_id] == ParticipantStatus.PAID
+    assert provider.refund_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_invoice_then_create_linked_revision_with_immutable_history(checkout):
+    path, repository, orders = checkout
+    order, allocations = await confirmed_order(orders)
+    payments = PaymentService(repository, MockPaymentProvider())
+    invoice = await payments.issue_invoice(
+        ALICE, order.id, (allocations[ALICE.actor_id],),
+        expected_version=order.version, key=RequestKey("pending-for-correction"),
+    )
+    fresh = await orders.get(OWNER, order.id)
+    with pytest.raises(InvalidTransition):
+        await orders.cancel_after_correction(OWNER, order.id, expected_version=fresh.version, key=RequestKey("too-soon"))
+    with pytest.raises(Forbidden):
+        await payments.cancel_invoice(ALICE, invoice.id)
+    assert (await payments.cancel_invoice(OWNER, invoice.id)).status == PaymentStatus.CANCELED
+    fresh = await orders.get(OWNER, order.id)
+    await orders.cancel_after_correction(OWNER, order.id, expected_version=fresh.version, key=RequestKey("closed"))
+    revised = await orders.revise_corrected(OWNER, order.id, key=RequestKey("new-version"))
+    assert revised.id != order.id and revised.total == order.total and revised.status == OrderStatus.COLLECTING
+    assert {item.id for item in revised.items}.isdisjoint(item.id for item in order.items)
+    assert await orders.revise_corrected(OWNER, order.id, key=RequestKey("new-version")) == revised
+    original = await payments.get_payment(ALICE, invoice.id)
+    assert original.amount == invoice.amount and original.status == PaymentStatus.CANCELED
+    async with aiosqlite.connect(path) as connection:
+        assert await connection.execute_fetchall(
+            "SELECT previous_order_id FROM order_revisions WHERE order_id = ?", (str(revised.id),),
+        ) == [(str(order.id),)]
+
+
+@pytest.mark.asyncio
+async def test_reminders_are_opt_in_bounded_stoppable_and_recheck_provider(checkout):
+    _, repository, orders = checkout
+    order, allocations = await confirmed_order(orders)
+    provider = MockPaymentProvider()
+    payments = PaymentService(repository, provider)
+    reminders = ReminderService(repository, payments)
+    alice = await payments.issue_invoice(
+        ALICE, order.id, (allocations[ALICE.actor_id],), expected_version=order.version, key=RequestKey("remind-alice"),
+    )
+    current = await orders.get(OWNER, order.id)
+    bob = await payments.issue_invoice(
+        BOB, order.id, (allocations[BOB.actor_id],), expected_version=current.version, key=RequestKey("paid-bob"),
+    )
+    provider.set_status(bob.provider_payment_id, PaymentStatus.SUCCEEDED)
+    sent = []
+
+    async def send(user, text):
+        sent.append((user, text))
+
+    now = datetime.now(timezone.utc)
+    assert await reminders.run_once(send, now=now + timedelta(hours=1)) == 0
+    with pytest.raises(Forbidden):
+        await reminders.set_enabled(ALICE, order.id, True)
+    await reminders.set_enabled(OWNER, order.id, True)
+    assert await reminders.run_once(send, now=now) == 0
+    assert sum(await asyncio.gather(*(
+        reminders.run_once(send, now=now + timedelta(hours=1)) for _ in range(2)
+    ))) == 1
+    assert all(user == ALICE.actor_id and "payments.invalid" not in text for user, text in sent)
+    assert (await payments.get_payment(BOB, bob.id)).status == PaymentStatus.SUCCEEDED
+    assert await reminders.run_once(send, now=now + timedelta(hours=1, minutes=15)) == 0
+    await reminders.set_enabled(OWNER, order.id, False)
+    assert await reminders.run_once(send, now=now + timedelta(hours=2)) == 0
+    await reminders.set_enabled(OWNER, order.id, True)
+    for hours in (2, 3):
+        assert await reminders.run_once(send, now=now + timedelta(hours=hours)) == 1
+    assert await reminders.run_once(send, now=now + timedelta(hours=4)) == 0
+    assert len(sent) == 3 and (await payments.get_payment(ALICE, alice.id)).status == PaymentStatus.PENDING

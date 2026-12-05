@@ -10,6 +10,7 @@ from app.ai.agent import IntentExtractor
 from app.ai.provider import IntentProviderUnavailable
 from app.ai.resolver import OrderIntentResolver, ProposedEdit
 from app.ai.schemas import Clarify
+from app.bot.corrections import CorrectionHandlers
 from app.bot.onboarding import SetupHandlers, TelegramPermissionsUnavailable
 from app.bot.views import my_share, order_button, order_summary, payment_view
 from app.catalog.service import CatalogService
@@ -21,6 +22,8 @@ from app.orders.commands import RemoveParticipant
 from app.orders.service import OrderService
 from app.payments.base import OutcomeUnknown, PaymentDTO, PaymentStatus, ProviderUnavailable
 from app.payments.mock import MockPaymentProvider
+from app.payments.refunds import RefundService
+from app.payments.reminders import ReminderService
 from app.payments.service import PaymentService
 
 
@@ -29,6 +32,7 @@ _HELP = (
     "В группе напишите «добавь 2 Латте», «измени Латте на 3» или «убери Латте».\n"
     "/order — заказ и подтверждение, /status — состояние заказа, /cancel — отмена.\n"
     "/setup — настройка бизнеса администратором, /join — участие в заказах группы.\n"
+    "/remind — напоминания, /refund — запрос возврата в личном чате.\n"
     "В личном чате: /my — ваша доля, /pay — тестовый счёт. "
     "Если доступно несколько групп, укажите её ID после команды."
 )
@@ -242,6 +246,10 @@ def build_dispatcher(
 ) -> Dispatcher:
     handlers = TelegramBot(repository, extractor, provider)
     setup = SetupHandlers(OnboardingService(repository, mcp_connection_refs=mcp_connection_refs))
+    corrections = CorrectionHandlers(
+        repository, handlers.orders, handlers.payments, RefundService(repository, provider),
+        ReminderService(repository, handlers.payments),
+    )
     router = Router()
     router.message.register(setup.begin, Command("setup"))
     router.message.register(setup.join, Command("join"))
@@ -251,10 +259,18 @@ def build_dispatcher(
     router.message.register(handlers.my, Command("my"))
     router.message.register(handlers.pay, Command("pay"))
     router.message.register(handlers.cancel, Command("cancel"))
+    router.message.register(corrections.request, Command("refund"))
+    router.message.register(corrections.approve, Command("approve_refund"))
+    router.message.register(corrections.refund_status, Command("refund_status"))
+    router.message.register(corrections.void, Command("void_invoice"))
+    router.message.register(corrections.close_order, Command("close_order"))
+    router.message.register(corrections.revise_order, Command("revise_order"))
+    router.message.register(corrections.remind, Command("remind"))
     router.message.register(handlers.text, F.text & ~F.text.startswith("/"))
     router.callback_query.register(handlers.order_callback, F.data.startswith("o:"))
     router.callback_query.register(handlers.mock_callback, F.data.startswith("m:"))
     router.callback_query.register(setup.confirm, F.data.startswith("s:"))
+    router.callback_query.register(corrections.approve_callback, F.data.startswith("f:"))
 
     dispatcher = Dispatcher()
     dispatcher.include_router(router)

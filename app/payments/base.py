@@ -21,10 +21,15 @@ class PaymentCapability(StrEnum):
     CREATE_PAYMENT = "create_payment"
     GET_PAYMENT = "get_payment"
     RECONCILE_PAYMENT = "reconcile_payment"
+    CANCEL_PAYMENT = "cancel_payment"
+    REFUND = "refund"
+    GET_REFUND = "get_refund"
+    RECONCILE_REFUND = "reconcile_refund"
 
 
 class FinancialOperation(StrEnum):
     CREATE_PAYMENT = "create_payment"
+    REFUND = "refund"
 
 
 PaymentMode = Literal["mock", "mcp"]
@@ -70,9 +75,50 @@ class PaymentDTO:
     expires_at: datetime | None = None
 
 
+class RefundStatus(StrEnum):
+    AWAITING_APPROVAL = "awaiting_approval"
+    SUBMITTING = "submitting"
+    PENDING = "pending"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class RefundSplit:
+    allocation_id: UUID
+    amount: Money
+
+
+@dataclass(frozen=True)
+class CreateRefundRequest:
+    merchant_reference: UUID
+    provider_payment_id: str
+    amount: Money
+    reason: str
+
+
+@dataclass(frozen=True)
+class ProviderRefund:
+    provider_refund_id: str
+    merchant_reference: UUID
+    provider_payment_id: str
+    amount: Money
+    status: RefundStatus
+
+
+@dataclass(frozen=True)
+class RefundDTO:
+    id: UUID
+    payment_id: UUID
+    amount: Money
+    status: RefundStatus
+    approved_by: int | None
+    provider_refund_id: str | None
+
+
 @dataclass(frozen=True)
 class Found:
-    result: ProviderPayment
+    result: ProviderPayment | ProviderRefund
 
 
 @dataclass(frozen=True)
@@ -114,3 +160,13 @@ class PaymentProvider(Protocol):
     async def reconcile(
         self, operation: FinancialOperation, *, idempotency_key: str
     ) -> ReconciliationResult: ...
+
+
+class RefundProvider(PaymentProvider, Protocol):
+    async def refund(self, request: CreateRefundRequest, *, idempotency_key: str) -> ProviderRefund: ...
+
+    async def get_refund(self, provider_refund_id: str) -> ProviderRefund: ...
+
+
+class CancellablePaymentProvider(PaymentProvider, Protocol):
+    async def cancel_payment(self, provider_payment_id: str) -> ProviderPayment: ...

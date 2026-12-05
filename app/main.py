@@ -1,6 +1,9 @@
 import argparse
 import asyncio
+import logging
+import sqlite3
 import sys
+from contextlib import suppress
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
@@ -12,18 +15,40 @@ from app.config import Settings
 from app.contracts import InvalidInput
 from app.db.repository import Repository
 from app.payments.mock import MockPaymentProvider
+from app.payments.reminders import ReminderService
+from app.payments.service import PaymentService
+
+
+async def _send_reminders(bot: Bot, reminders: ReminderService) -> None:
+    async def send(chat_id: int, text: str) -> None:
+        try:
+            await bot.send_message(chat_id, text)
+        except TelegramAPIError:
+            logging.getLogger(__name__).info("Не удалось доставить напоминание.")
+
+    while True:
+        try:
+            await reminders.run_once(send)
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning("Хранилище напоминаний временно недоступно.")
+        await asyncio.sleep(60)
 
 
 async def _poll(settings: Settings, token: str, extractor: IntentExtractor) -> None:
     repository = Repository(settings.database_path)
     await repository.initialize()
-    dispatcher = build_dispatcher(
-        repository, extractor, MockPaymentProvider(), mcp_connection_refs=settings.mcp_connection_refs,
-    )
+    provider = MockPaymentProvider()
+    dispatcher = build_dispatcher(repository, extractor, provider, mcp_connection_refs=settings.mcp_connection_refs)
     async with Bot(token) as bot:
-        await dispatcher.start_polling(
-            bot, allowed_updates=dispatcher.resolve_used_update_types(), handle_as_tasks=False, close_bot_session=False,
-        )
+        worker = asyncio.create_task(_send_reminders(bot, ReminderService(repository, PaymentService(repository, provider))))
+        try:
+            await dispatcher.start_polling(
+                bot, allowed_updates=dispatcher.resolve_used_update_types(), handle_as_tasks=False, close_bot_session=False,
+            )
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
 
 
 def main() -> int:

@@ -103,7 +103,7 @@ class OnboardingService:
             raise ProviderUnavailable("An MCP connection alias has not been configured.")
         draft = SetupDraft(uuid4(), replace(request, name=name, currency=currency, payment_connection_ref=reference))
 
-        async with self._repository.onboarding_transaction() as connection:
+        async with self._repository.administrative_transaction() as connection:
             binding = await _owner_binding(connection, member)
             if binding is not None and binding["currency"] != currency:
                 raise Conflict("The currency of an existing business cannot change.")
@@ -121,7 +121,7 @@ class OnboardingService:
         return draft
 
     async def pending(self, member: VerifiedMember) -> SetupDraft | None:
-        async with self._repository.onboarding_transaction(write=False) as connection:
+        async with self._repository.administrative_transaction(write=False) as connection:
             draft = await _draft(connection, member)
             if draft is None:
                 return None
@@ -129,7 +129,7 @@ class OnboardingService:
             return SetupDraft(UUID(draft["id"]), _setup_request(draft))
 
     async def has_draft(self, chat_id: int, actor_id: int) -> bool:
-        async with self._repository.onboarding_transaction(write=False) as connection:
+        async with self._repository.administrative_transaction(write=False) as connection:
             rows = await connection.execute_fetchall(
                 "SELECT 1 FROM business_setup_drafts WHERE chat_id = ? AND actor_id = ?",
                 (chat_id, actor_id),
@@ -141,7 +141,7 @@ class OnboardingService:
     ) -> ImportPreview:
         preview = parse_price_list(data, format=format, currency=draft.request.currency)
         catalog = None if preview.errors else json.dumps([asdict(row) for row in preview.rows], ensure_ascii=False)
-        async with self._repository.onboarding_transaction() as connection:
+        async with self._repository.administrative_transaction() as connection:
             await _owner_binding(connection, member)
             stored = await _draft(connection, member)
             if stored is None or stored["id"] != str(draft.id) or _setup_request(stored) != draft.request:
@@ -156,7 +156,7 @@ class OnboardingService:
         return preview
 
     async def confirm(self, member: VerifiedMember, preview_id: UUID) -> BusinessDTO:
-        async with self._repository.onboarding_transaction() as connection:
+        async with self._repository.administrative_transaction() as connection:
             binding = await _owner_binding(connection, member)
             draft = await _draft(connection, member)
             if draft is None or draft["id"] != str(preview_id) or draft["catalog_json"] is None:
@@ -211,11 +211,16 @@ class OnboardingService:
         new = (request.payment_mode, request.payment_connection_ref)
         if old != new:
             outstanding = await connection.execute_fetchall(
-                "SELECT 1 FROM payments WHERE business_id = ? AND status IN ('creating', 'pending') LIMIT 1",
-                (business,),
+                """
+                SELECT 1 FROM payments WHERE business_id = ? AND status IN ('creating', 'pending')
+                UNION ALL
+                SELECT 1 FROM refunds WHERE business_id = ? AND status IN ('submitting', 'pending')
+                LIMIT 1
+                """,
+                (business, business),
             )
             if outstanding:
-                raise Conflict("Settle outstanding invoices before changing the payment connection.")
+                raise Conflict("Settle outstanding invoices and refunds before changing the payment connection.")
         await connection.execute(
             """
             INSERT INTO business_payment_configs (business_id, payment_mode, connection_ref)
@@ -226,7 +231,7 @@ class OnboardingService:
         )
 
     async def join(self, member: VerifiedMember) -> None:
-        async with self._repository.onboarding_transaction() as connection:
+        async with self._repository.administrative_transaction() as connection:
             binding = await _binding(connection, member.chat_id)
             if binding is None:
                 raise NotFound("This group has no business yet.")

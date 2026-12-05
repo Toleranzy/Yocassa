@@ -73,7 +73,7 @@ def order_button(order: OrderDTO, action: str) -> InlineKeyboardMarkup:
 
 def payment_view(payment: PaymentDTO, chat_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
     label = "Тестовый счёт" if payment.mode == "mock" else "Счёт"
-    text = f"{label}: {money(payment.amount)}. {_PAYMENT_STATUS[payment.status]}."
+    text = f"{label}: {money(payment.amount)}. {_PAYMENT_STATUS[payment.status]}.\nID: {payment.id}"
     if payment.confirmation_url:
         text += f"\n{payment.confirmation_url}"
     button = None

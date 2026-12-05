@@ -25,9 +25,12 @@ from app.db.models import (
     Role,
 )
 from app.db.payments import PaymentStore
+from app.db.refunds import RefundStore
 
 
-_MIGRATIONS = ("schema.sql", "catalog_imports.sql", "telegram_updates.sql", "business_setup.sql")
+_MIGRATIONS = (
+    "schema.sql", "catalog_imports.sql", "telegram_updates.sql", "business_setup.sql", "refunds_reminders.sql",
+)
 
 
 class Repository:
@@ -88,8 +91,8 @@ class Repository:
             ) as cursor:
                 return cursor.rowcount == 1
 
-    def onboarding_transaction(self, *, write: bool = True) -> AbstractAsyncContextManager[aiosqlite.Connection]:
-        """Open an administrative transaction before a tenant may exist."""
+    def administrative_transaction(self, *, write: bool = True) -> AbstractAsyncContextManager[aiosqlite.Connection]:
+        """Open a transaction for trusted setup or cross-tenant maintenance."""
         return self._connection_transaction(write=write)
 
     @asynccontextmanager
@@ -125,6 +128,27 @@ class UnitOfWork:
         self._connection = connection
         self._business_id = business_id
         self.payments = PaymentStore(connection, business_id)
+        self.refunds = RefundStore(connection, business_id)
+
+    async def set_reminders(self, order_id: UUID, enabled: bool) -> None:
+        await self._connection.execute(
+            """
+            INSERT INTO reminder_orders (business_id, order_id, enabled) VALUES (?, ?, ?)
+            ON CONFLICT (business_id, order_id) DO UPDATE SET enabled = excluded.enabled
+            """,
+            (str(self._business_id), str(order_id), enabled),
+        )
+
+    async def link_revision(self, order_id: UUID, previous_id: UUID) -> None:
+        async with self._connection.execute(
+            """
+            INSERT INTO order_revisions (business_id, order_id, previous_order_id)
+            VALUES (?, ?, ?) ON CONFLICT (business_id, previous_order_id) DO NOTHING
+            """,
+            (str(self._business_id), str(order_id), str(previous_id)),
+        ) as cursor:
+            if not cursor.rowcount:
+                raise Conflict("An order revision already exists.")
 
     async def get_business_currency(self) -> str:
         rows = await self._connection.execute_fetchall(
