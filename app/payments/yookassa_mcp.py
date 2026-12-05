@@ -111,21 +111,32 @@ def _confirmation_url(value: str | None) -> str | None:
     return value
 
 
-def _payment(payload: dict) -> ProviderPayment:
+def _payment(payload: dict, tool: Tool | None = None) -> ProviderPayment:
     payload = _unwrap(payload, "payment")
     status = PaymentStatus(payload["status"])
     if status not in {PaymentStatus.PENDING, PaymentStatus.SUCCEEDED, PaymentStatus.CANCELED}:
         raise ValueError("Unsupported payment state.")
-    if status == PaymentStatus.SUCCEEDED and payload.get("paid") is not True:
+    schema = tool.outputSchema if tool else None
+    status_only = (
+        schema is not None
+        and {"id", "amount", "created_at", "status"}.issubset(schema.get("required", ()))
+        and "confirmation_url" in schema.get("properties", {})
+        and "paid" not in schema.get("properties", {})
+    )
+    if status == PaymentStatus.SUCCEEDED and payload.get("paid") is not True and ("paid" in payload or not status_only):
         raise ValueError("A successful payment must have paid=true.")
     confirmation = payload.get("confirmation") or {}
+    nested_url = confirmation.get("confirmation_url")
+    flat_url = payload.get("confirmation_url")
+    if nested_url is not None and flat_url is not None and nested_url != flat_url:
+        raise ValueError("Conflicting payment confirmation URLs.")
     expiry = payload.get("expires_at")
     expires_at = datetime.fromisoformat(expiry) if expiry is not None else None
     if expires_at is not None and expires_at.utcoffset() is None:
         raise ValueError("Payment expiry must include a timezone.")
     return ProviderPayment(
         _identifier(payload["id"]), _reference(payload), _amount(payload["amount"]), status,
-        _confirmation_url(confirmation.get("confirmation_url")) if status == PaymentStatus.PENDING else None,
+        _confirmation_url(flat_url if flat_url is not None else nested_url) if status == PaymentStatus.PENDING else None,
         expires_at,
     )
 
@@ -247,10 +258,18 @@ class YooKassaMCPProvider:
         lookup = {
             "create_payment": PaymentCapability.CREATE_PAYMENT,
             "get_payment": PaymentCapability.GET_PAYMENT,
-            "get_payments_list": PaymentCapability.RECONCILE_PAYMENT,
             "get_refund": PaymentCapability.GET_REFUND,
         }
-        return frozenset(capability for name, capability in lookup.items() if name in tools)
+        capabilities = {capability for name, capability in lookup.items() if name in tools}
+        if self._payment_list_tool(tools) is not None:
+            capabilities.add(PaymentCapability.RECONCILE_PAYMENT)
+        return frozenset(capabilities)
+
+    @staticmethod
+    def _payment_list_tool(tools: dict[str, Tool]) -> Tool | None:
+        if "get_payment" in tools and "get_payments" in tools:
+            return tools["get_payments"]
+        return tools.get("get_payments_list")
 
     async def create_payment(
         self, request: CreatePaymentRequest, *, idempotency_key: str,
@@ -264,12 +283,14 @@ class YooKassaMCPProvider:
                     raise ProviderUnavailable("YooKassa MCP has no create_payment tool.")
                 arguments = _payment_arguments(tool, request, idempotency_key, self._return_url)
                 submitted = True
-                payment = _payment(_object(await session.call_tool(tool.name, arguments)))
+                payment = _payment(_object(await session.call_tool(tool.name, arguments)), tool)
                 if payment.status == PaymentStatus.SUCCEEDED:
                     check = tools.get("get_payment")
                     if check is None:
                         raise ValueError("The provider cannot confirm a payment status.")
-                    observed = _payment(await self._call_read(session, check, "payment_id", payment.provider_payment_id))
+                    observed = _payment(
+                        await self._call_read(session, check, "payment_id", payment.provider_payment_id), check,
+                    )
                     if observed.provider_payment_id != payment.provider_payment_id:
                         raise ValueError("Unexpected payment ID.")
                     payment = observed
@@ -283,13 +304,13 @@ class YooKassaMCPProvider:
                 raise OutcomeUnknown("YooKassa MCP payment submission requires reconciliation.") from None
             raise ProviderUnavailable("YooKassa MCP could not prepare the payment.") from None
 
-    async def _read(self, tool_name: str, field: str, identifier: str) -> dict:
+    async def _read(self, tool_name: str, field: str, identifier: str) -> tuple[dict, Tool]:
         try:
             async with self._session() as session:
                 tool = (await self._discover(session)).get(tool_name)
                 if tool is None:
                     raise ProviderUnavailable("This YooKassa MCP lookup is unavailable.")
-                return await self._call_read(session, tool, field, identifier)
+                return await self._call_read(session, tool, field, identifier), tool
         except Exception:
             raise ProviderUnavailable("YooKassa MCP lookup did not return valid data.") from None
 
@@ -301,7 +322,7 @@ class YooKassaMCPProvider:
 
     async def get_payment(self, provider_payment_id: str) -> ProviderPayment:
         try:
-            payment = _payment(await self._read("get_payment", "payment_id", provider_payment_id))
+            payment = _payment(*await self._read("get_payment", "payment_id", provider_payment_id))
             if payment.provider_payment_id != provider_payment_id:
                 raise ValueError("Unexpected payment ID.")
             return payment
@@ -310,7 +331,8 @@ class YooKassaMCPProvider:
 
     async def get_refund(self, provider_refund_id: str) -> ProviderRefund:
         try:
-            refund = _refund(await self._read("get_refund", "refund_id", provider_refund_id))
+            payload, _ = await self._read("get_refund", "refund_id", provider_refund_id)
+            refund = _refund(payload)
             if refund.provider_refund_id != provider_refund_id:
                 raise ValueError("Unexpected refund ID.")
             return refund
@@ -325,23 +347,27 @@ class YooKassaMCPProvider:
         try:
             reference = UUID(idempotency_key.removeprefix("invoice:"))
             async with self._session() as session:
-                tool = (await self._discover(session)).get("get_payments_list")
+                tools = await self._discover(session)
+                tool = self._payment_list_tool(tools)
                 if tool is None:
                     return Unresolved()
-                return await self._scan_payments(session, tool, reference)
+                return await self._scan_payments(session, tool, reference, tools.get("get_payment"))
         except Exception:
             return Unresolved()
 
     @staticmethod
-    async def _scan_payments(session: ClientSession, tool: Tool, reference: UUID) -> ReconciliationResult:
+    async def _scan_payments(
+        session: ClientSession, tool: Tool, reference: UUID, get_payment: Tool | None,
+    ) -> ReconciliationResult:
         properties = tool.inputSchema.get("properties", {})
-        matches: dict[str, ProviderPayment] = {}
+        cursor_field = next((name for name in ("next_cursor", "cursor") if name in properties), None)
+        matches: dict[str, dict] = {}
         cursor = None
         seen = set()
         for _ in range(3):
-            if cursor is not None and "cursor" not in properties:
+            if cursor is not None and cursor_field is None:
                 return Unresolved()
-            paging = {"cursor": cursor} if cursor is not None else {}
+            paging = {cursor_field: cursor} if cursor is not None else {}
             candidates = ({**paging, "limit": 50}, paging) if "limit" in properties else (paging,)
             payload = _unwrap(_object(await session.call_tool(tool.name, _arguments(tool, candidates))), "payments")
             for item in payload["items"]:
@@ -350,11 +376,25 @@ class YooKassaMCPProvider:
                 except (AttributeError, TypeError, ValueError):
                     continue
                 if candidate == reference:
-                    payment = _payment(item)
-                    matches[payment.provider_payment_id] = payment
+                    identifier = _identifier(item["id"])
+                    if identifier in matches and matches[identifier] != item:
+                        return Unresolved()
+                    matches[identifier] = item
             cursor = payload.get("next_cursor")
             if cursor is None:
-                return Found(next(iter(matches.values()))) if len(matches) == 1 else Unresolved()
+                if len(matches) != 1:
+                    return Unresolved()
+                identifier, item = next(iter(matches.items()))
+                if tool.name == "get_payments":
+                    if get_payment is None:
+                        return Unresolved()
+                    payload = await YooKassaMCPProvider._call_read(session, get_payment, "payment_id", identifier)
+                    payment = _payment(payload, get_payment)
+                    if payment.provider_payment_id != identifier or payment.merchant_reference != reference:
+                        return Unresolved()
+                else:
+                    payment = _payment(item)
+                return Found(payment)
             if not isinstance(cursor, str) or cursor in seen:
                 return Unresolved()
             seen.add(cursor)
