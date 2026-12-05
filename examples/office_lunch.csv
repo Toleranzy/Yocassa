@@ -1,0 +1,3 @@
+sku,name,description,price,currency,unit,active
+L001,Латте,Кофе 300 мл,250.50,RUB,шт,true
+S001,Сэндвич,Курица и овощи,320,RUB,шт,true
