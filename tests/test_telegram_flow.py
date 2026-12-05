@@ -1,5 +1,6 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from itertools import count
 from pathlib import Path
 from uuid import UUID
 
@@ -16,11 +17,14 @@ from app.ai.agent import IntentExtractor
 from app.ai.mock import MockIntentProvider
 from app.bot.demo import seed_demo
 from app.bot.dispatcher import build_dispatcher
-from app.contracts import Conflict, NotFound
-from app.db.models import OrderStatus
+from app.contracts import Conflict, NotFound, RequestKey
+from app.db.models import Money, OrderStatus
 from app.db.repository import Repository
 from app.orders.service import OrderService
+from app.payments.base import PaymentStatus
 from app.payments.mock import MockPaymentProvider
+from app.payments.reminders import ReminderService
+from app.payments.service import PaymentService
 
 
 GROUP = -1001001
@@ -94,7 +98,7 @@ def callback(update_id, user, chat_id, data):
 async def telegram(tmp_path):
     path = tmp_path / "demo.sqlite3"
     await seed_demo(path, GROUP, OWNER.id, [ALICE.id], SEED)
-    await seed_demo(path, OTHER_GROUP, OTHER.id, [OWNER.id], SEED)
+    await seed_demo(path, OTHER_GROUP, OTHER.id, [OWNER.id], SEED.with_name("merch.md"))
     repository = Repository(path)
     provider = MockPaymentProvider()
     session = RecordingSession()
@@ -106,7 +110,7 @@ async def telegram(tmp_path):
             await dispatcher.feed_update(bot, update)
             return session.calls[start:]
 
-        yield repository, feed
+        yield repository, provider, feed
 
 
 def posted(calls):
@@ -119,7 +123,7 @@ def button(call):
 
 @pytest.mark.asyncio
 async def test_group_order_to_mock_payment_and_paid_status(telegram):
-    repository, feed = telegram
+    repository, _, feed = telegram
     order_service = OrderService(repository)
     ctx = await repository.resolve_telegram_context(ALICE.id, GROUP)
 
@@ -186,7 +190,7 @@ async def test_group_order_to_mock_payment_and_paid_status(telegram):
 
 @pytest.mark.asyncio
 async def test_duplicate_updates_and_private_group_selection(telegram):
-    repository, feed = telegram
+    repository, _, feed = telegram
     cmd = message(21, ALICE, GROUP, "добавь 1 Латте")
     await asyncio.gather(feed(cmd), feed(cmd))
     ctx = await repository.resolve_telegram_context(ALICE.id, GROUP)
@@ -212,6 +216,82 @@ async def test_demo_seed_preserves_existing_binding_and_members(tmp_path):
     assert (await repository.resolve_telegram_context(ALICE.id, GROUP)).actor_id == ALICE.id
     with pytest.raises(Conflict):
         await seed_demo(path, GROUP, OTHER.id, [], SEED)
+
+
+@pytest.mark.asyncio
+async def test_two_business_mock_demo_through_corrections_and_refund(telegram):
+    repository, provider, feed = telegram
+    orders = OrderService(repository)
+    payments = PaymentService(repository, provider)
+    reminders = ReminderService(repository, payments)
+    cafe = await repository.resolve_telegram_context(OWNER.id, GROUP)
+    shop = await repository.resolve_telegram_context(OTHER.id, OTHER_GROUP)
+    update_ids = count(1)
+
+    async def say(user, chat_id, text):
+        return posted(await feed(message(next(update_ids), user, chat_id, text)))
+
+    async def press(user, chat_id, reply):
+        return posted(await feed(callback(next(update_ids), user, chat_id, button(reply))))
+
+    await say(ALICE, GROUP, "добавь 1 Латте")
+    assert "501,00 RUB" in (await say(ALICE, GROUP, "измени Латте на 2")).text
+    await say(OWNER, GROUP, "добавь 1 Латте")
+    await press(OWNER, GROUP, await say(OWNER, GROUP, "/order"))
+    cafe_draft = await orders.get_active(cafe)
+    cafe_order = await orders.confirm(
+        cafe, cafe_draft.id, expected_version=cafe_draft.version,
+        key=RequestKey("demo-pay-for-colleague"), payer_by_beneficiary={ALICE.id: OWNER.id},
+    )
+    cafe_shares = {share.beneficiary_id: share for share in await orders.allocations(cafe, cafe_order.id)}
+    assert cafe_shares[ALICE.id].payer_id == OWNER.id
+    assert "нет назначенных долей" in (await say(ALICE, ALICE.id, f"/pay {GROUP}")).text
+    cafe_invoice = await say(OWNER, OWNER.id, f"/pay {GROUP}")
+    assert "Тестовый счёт: 751,50 RUB" in cafe_invoice.text
+    cafe_payment_id = UUID(hex=button(cafe_invoice).split(":")[1])
+    assert "Оплачено" in (await press(OWNER, OWNER.id, cafe_invoice)).text
+
+    assert "Кружка × 1" in (await say(OTHER, OTHER_GROUP, "добавь 1 Кружка")).text
+    shop_review = await press(OTHER, OTHER_GROUP, await say(OTHER, OTHER_GROUP, "/order"))
+    await press(OTHER, OTHER_GROUP, shop_review)
+    shop_order = await orders.get_active(shop)
+    shop_invoice = await say(OTHER, OTHER.id, f"/pay {OTHER_GROUP}")
+    assert "Тестовый счёт: 590,00 RUB. Ожидает оплаты" in shop_invoice.text
+    shop_payment_id = UUID(hex=button(shop_invoice).split(":")[1])
+    with pytest.raises(NotFound):
+        await payments.get_payment(shop, cafe_payment_id)
+
+    await say(OWNER, GROUP, "/remind on")
+    await say(OTHER, OTHER_GROUP, "/remind on")
+    sent = []
+
+    async def record_reminder(user_id, text):
+        sent.append((user_id, text))
+
+    now = datetime.now(timezone.utc)
+    assert await reminders.run_once(record_reminder, now=now) == 0
+    assert await reminders.run_once(record_reminder, now=now + timedelta(hours=1)) == 1
+    assert sent == [(OTHER.id, f"Напоминание о счёте из группы {OTHER_GROUP}. Откройте /pay {OTHER_GROUP}.")]
+    assert (await payments.get_payment(shop, shop_payment_id)).status == PaymentStatus.PENDING
+
+    assert "Счёт отменён" in (await say(OTHER, OTHER_GROUP, f"/void_invoice {shop_payment_id}")).text
+    await say(OTHER, OTHER_GROUP, f"/close_order {shop_order.id}")
+    await say(OTHER, OTHER_GROUP, f"/revise_order {shop_order.id}")
+    assert "1180,00 RUB" in (await say(OTHER, OTHER_GROUP, "измени Кружка на 2")).text
+    revised = await orders.get_active(shop)
+    assert revised.id != shop_order.id
+    assert (await orders.get(shop, shop_order.id)).total == Money(59000, "RUB")
+    assert (await payments.get_payment(shop, shop_payment_id)).status == PaymentStatus.CANCELED
+    assert await reminders.run_once(record_reminder, now=now + timedelta(hours=2)) == 0
+
+    request = await say(
+        OWNER, OWNER.id, f"/refund {GROUP} {cafe_payment_id} {cafe_shares[ALICE.id].id}:100 | Часть заказа",
+    )
+    refund_id = request.text.split("ID: ", 1)[1].splitlines()[0]
+    approval = await say(OWNER, GROUP, f"/approve_refund {refund_id}")
+    assert "Возврат 1,00 RUB: выполнен" in (await press(OWNER, GROUP, approval)).text
+    assert "Частичный возврат" in (await say(ALICE, ALICE.id, f"/my {GROUP}")).text
+    assert (await payments.get_payment(cafe, cafe_payment_id)).status == PaymentStatus.PARTIALLY_REFUNDED
 
 
 @pytest.mark.asyncio

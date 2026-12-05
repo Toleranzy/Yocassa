@@ -18,7 +18,8 @@ async def seed_demo(
 ) -> None:
     if not -(2**63) <= chat_id < 0 or any(not 0 < user < 2**63 for user in [owner_id, *participants]):
         raise InvalidInput("Use a negative Telegram group ID and positive user IDs.")
-    preview = parse_price_list(catalog_path.read_bytes(), format="csv", currency="RUB")
+    catalog_format = "markdown" if catalog_path.suffix.lower() in (".md", ".markdown") else "csv"
+    preview = parse_price_list(catalog_path.read_bytes(), format=catalog_format, currency="RUB")
     if preview.errors:
         raise InvalidInput("Use a valid RUB price list for the demo.")
     await Repository(path).initialize()
