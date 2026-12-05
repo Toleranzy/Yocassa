@@ -1,7 +1,7 @@
 import json
 import sqlite3
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
@@ -27,7 +27,7 @@ from app.db.models import (
 from app.db.payments import PaymentStore
 
 
-_MIGRATIONS = ("schema.sql", "catalog_imports.sql", "telegram_updates.sql")
+_MIGRATIONS = ("schema.sql", "catalog_imports.sql", "telegram_updates.sql", "business_setup.sql")
 
 
 class Repository:
@@ -88,6 +88,10 @@ class Repository:
             ) as cursor:
                 return cursor.rowcount == 1
 
+    def onboarding_transaction(self, *, write: bool = True) -> AbstractAsyncContextManager[aiosqlite.Connection]:
+        """Open an administrative transaction before a tenant may exist."""
+        return self._connection_transaction(write=write)
+
     @asynccontextmanager
     async def transaction(self, business_id: UUID, *, write: bool = True) -> AsyncIterator["UnitOfWork"]:
         """Open an existing business's transaction."""
@@ -127,6 +131,13 @@ class UnitOfWork:
             "SELECT currency FROM businesses WHERE id = ?", (str(self._business_id),)
         )
         return rows[0]["currency"]
+
+    async def get_payment_configuration(self) -> tuple[str, str | None]:
+        rows = await self._connection.execute_fetchall(
+            "SELECT payment_mode, connection_ref FROM business_payment_configs WHERE business_id = ?",
+            (str(self._business_id),),
+        )
+        return (rows[0]["payment_mode"], rows[0]["connection_ref"]) if rows else ("mock", None)
 
     async def get_catalog_item(self, item_id: UUID) -> CatalogItemDTO:
         rows = await self._connection.execute_fetchall(
