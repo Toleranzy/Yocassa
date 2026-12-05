@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from uuid import UUID
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -9,11 +10,13 @@ from app.ai.agent import IntentExtractor
 from app.ai.provider import IntentProviderUnavailable
 from app.ai.resolver import OrderIntentResolver, ProposedEdit
 from app.ai.schemas import Clarify
+from app.bot.onboarding import SetupHandlers, TelegramPermissionsUnavailable
 from app.bot.views import my_share, order_button, order_summary, payment_view
 from app.catalog.service import CatalogService
 from app.contracts import Conflict, Forbidden, InvalidInput, InvalidTransition, NotFound, RequestKey, TenantContext
 from app.db.models import OrderDTO, OrderStatus, Role
 from app.db.repository import Repository
+from app.onboarding.service import OnboardingService
 from app.orders.commands import RemoveParticipant
 from app.orders.service import OrderService
 from app.payments.base import OutcomeUnknown, PaymentDTO, PaymentStatus, ProviderUnavailable
@@ -25,6 +28,7 @@ _GROUPS = {ChatType.GROUP, ChatType.SUPERGROUP}
 _HELP = (
     "В группе напишите «добавь 2 Латте», «измени Латте на 3» или «убери Латте».\n"
     "/order — заказ и подтверждение, /status — состояние заказа, /cancel — отмена.\n"
+    "/setup — настройка бизнеса администратором, /join — участие в заказах группы.\n"
     "В личном чате: /my — ваша доля, /pay — тестовый счёт. "
     "Если доступно несколько групп, укажите её ID после команды."
 )
@@ -42,7 +46,8 @@ _ERRORS = {
     InvalidTransition: "Действие недоступно в текущем состоянии заказа.",
     IntentProviderUnavailable: "Распознавание временно недоступно. Попробуйте позже.",
     OutcomeUnknown: "Статус счёта уточняется. Откройте /pay позже.",
-    ProviderUnavailable: "Тестовый провайдер временно недоступен. Попробуйте позже.",
+    ProviderUnavailable: "Платёжное подключение сейчас недоступно.",
+    TelegramPermissionsUnavailable: "Не удалось проверить права в Telegram. Проверьте права бота в группе.",
     GroupSelectionRequired: "Укажите ID группы после команды, например /pay -1001234567890.",
 }
 
@@ -231,9 +236,16 @@ class TelegramBot:
         await self.send_payment(message, ctx, updated)
 
 
-def build_dispatcher(repository: Repository, extractor: IntentExtractor, provider: MockPaymentProvider) -> Dispatcher:
+def build_dispatcher(
+    repository: Repository, extractor: IntentExtractor, provider: MockPaymentProvider,
+    *, mcp_connection_refs: Mapping[int, str] | None = None,
+) -> Dispatcher:
     handlers = TelegramBot(repository, extractor, provider)
+    setup = SetupHandlers(OnboardingService(repository, mcp_connection_refs=mcp_connection_refs))
     router = Router()
+    router.message.register(setup.begin, Command("setup"))
+    router.message.register(setup.join, Command("join"))
+    router.message.register(setup.catalog, F.document)
     router.message.register(handlers.help, Command("start", "help"))
     router.message.register(handlers.summary, Command("order", "status"))
     router.message.register(handlers.my, Command("my"))
@@ -242,6 +254,7 @@ def build_dispatcher(repository: Repository, extractor: IntentExtractor, provide
     router.message.register(handlers.text, F.text & ~F.text.startswith("/"))
     router.callback_query.register(handlers.order_callback, F.data.startswith("o:"))
     router.callback_query.register(handlers.mock_callback, F.data.startswith("m:"))
+    router.callback_query.register(setup.confirm, F.data.startswith("s:"))
 
     dispatcher = Dispatcher()
     dispatcher.include_router(router)

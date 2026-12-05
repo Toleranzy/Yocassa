@@ -2,19 +2,20 @@ import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 
+import aiosqlite
 import pytest
 import pytest_asyncio
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
 from aiogram.enums import ChatType
-from aiogram.methods import AnswerCallbackQuery, SendMessage
-from aiogram.types import CallbackQuery, Chat, Message, Update, User
+from aiogram.methods import AnswerCallbackQuery, GetChatMember, GetFile, SendMessage
+from aiogram.types import CallbackQuery, Chat, ChatMemberLeft, ChatMemberMember, ChatMemberOwner, Document, File, Message, Update, User
 
 from app.ai.agent import IntentExtractor
 from app.ai.mock import MockIntentProvider
 from app.bot.demo import seed_demo
 from app.bot.dispatcher import build_dispatcher
-from app.contracts import Conflict
+from app.contracts import Conflict, NotFound
 from app.db.models import OrderStatus
 from app.db.repository import Repository
 from app.orders.service import OrderService
@@ -33,6 +34,8 @@ class RecordingSession(BaseSession):
     def __init__(self):
         super().__init__()
         self.calls = []
+        self.members = {}
+        self.files = {}
 
     async def close(self):
         pass
@@ -41,6 +44,16 @@ class RecordingSession(BaseSession):
         self.calls.append(method)
         if isinstance(method, AnswerCallbackQuery):
             return True
+        if isinstance(method, GetChatMember):
+            user = User(id=method.user_id, is_bot=False, first_name=str(method.user_id))
+            status = self.members.get((method.chat_id, method.user_id), "left")
+            if status == "owner":
+                return ChatMemberOwner(user=user, is_anonymous=False)
+            if status == "member":
+                return ChatMemberMember(user=user)
+            return ChatMemberLeft(user=user)
+        if isinstance(method, GetFile):
+            return File(file_id=method.file_id, file_unique_id=method.file_id, file_path=method.file_id)
         if isinstance(method, SendMessage):
             return Message(
                 message_id=len(self.calls), date=datetime.now(timezone.utc),
@@ -48,9 +61,8 @@ class RecordingSession(BaseSession):
             )
         raise AssertionError(f"Unexpected Telegram call: {type(method).__name__}")
 
-    async def stream_content(self, *args, **kwargs):
-        raise AssertionError("Unexpected Telegram download.")
-        yield b""
+    async def stream_content(self, url, *args, **kwargs):
+        yield self.files[url.rsplit("/", 1)[-1]]
 
 
 def chat(chat_id):
@@ -185,3 +197,105 @@ async def test_demo_seed_preserves_existing_binding_and_members(tmp_path):
     assert (await repository.resolve_telegram_context(ALICE.id, GROUP)).actor_id == ALICE.id
     with pytest.raises(Conflict):
         await seed_demo(path, GROUP, OTHER.id, [], SEED)
+
+
+@pytest.mark.asyncio
+async def test_setup_two_businesses_isolates_catalogs_and_checks_administration(tmp_path):
+    path = tmp_path / "wizard.sqlite3"
+    repository = Repository(path)
+    await repository.initialize()
+    session = RecordingSession()
+    session.members.update({
+        (GROUP, OWNER.id): "owner",
+        (GROUP, ALICE.id): "member",
+        (GROUP, OTHER.id): "owner",
+        (OTHER_GROUP, OTHER.id): "owner",
+    })
+    session.files.update({
+        "lunch": SEED.read_bytes(),
+        "merch": SEED.with_name("merch.md").read_bytes(),
+        "invalid": b"sku,name,price,currency\nX,Tea,-1,RUB\n",
+    })
+    dispatcher = build_dispatcher(
+        repository, IntentExtractor(MockIntentProvider()), MockPaymentProvider(),
+        mcp_connection_refs={OTHER_GROUP: "demo_mcp"},
+    )
+    order_service = OrderService(repository)
+
+    async with Bot("123456:fixture", session=session) as bot:
+        async def feed(update):
+            start = len(session.calls)
+            await dispatcher.feed_update(bot, update)
+            return session.calls[start:]
+
+        async def upload(update_id, user, group, file_id, name):
+            return await feed(Update(
+                update_id=update_id,
+                message=Message(
+                    message_id=update_id, date=datetime.now(timezone.utc), from_user=user,
+                    chat=chat(group), document=Document(
+                        file_id=file_id, file_unique_id=file_id, file_name=name, file_size=len(session.files[file_id]),
+                    ),
+                ),
+            ))
+
+        denied = await feed(message(101, ALICE, GROUP, "/setup Чужой | RUB | mock"))
+        assert "нет прав" in posted(denied).text
+        await feed(message(102, OWNER, GROUP, "/setup Кофейня | RUB | mock"))
+        assert "Исправьте прайс" in posted(await upload(103, OWNER, GROUP, "invalid", "invalid.csv")).text
+        first = button(posted(await upload(104, OWNER, GROUP, "lunch", "lunch.csv")))
+        fresh = button(posted(await upload(105, OWNER, GROUP, "lunch", "lunch.csv")))
+        for update in (
+            callback(106, OWNER, GROUP, first),
+            callback(107, OTHER, GROUP, fresh),
+            callback(108, OTHER, OTHER_GROUP, fresh),
+        ):
+            assert any(call.show_alert for call in await feed(update) if isinstance(call, AnswerCallbackQuery))
+        with pytest.raises(NotFound):
+            await repository.resolve_telegram_context(OWNER.id, GROUP)
+
+        session.members[(GROUP, OWNER.id)] = "member"
+        revoked = await feed(callback(109, OWNER, GROUP, fresh))
+        assert any(call.show_alert for call in revoked if isinstance(call, AnswerCallbackQuery))
+        session.members[(GROUP, OWNER.id)] = "owner"
+        assert "Кофейня" in posted(await feed(callback(110, OWNER, GROUP, fresh))).text
+        takeover = await feed(message(111, OTHER, GROUP, "/setup Новый владелец | RUB | mock"))
+        assert "нет прав" in posted(takeover).text
+
+        out_of_group = await feed(message(112, ALICE, OTHER_GROUP, "/join"))
+        assert "нет прав" in posted(out_of_group).text
+        assert "Участие" in posted(await feed(message(113, ALICE, GROUP, "/join"))).text
+        await feed(message(114, OTHER, OTHER_GROUP, "/setup Мерч | RUB | mcp"))
+        second = button(posted(await upload(115, OTHER, OTHER_GROUP, "merch", "merch.md")))
+        saved = posted(await feed(callback(116, OTHER, OTHER_GROUP, second)))
+        assert "MCP сохранена" in saved.text and "demo_mcp" not in saved.text
+
+        first_ctx = await repository.resolve_telegram_context(ALICE.id, GROUP)
+        other_ctx = await repository.resolve_telegram_context(OTHER.id, OTHER_GROUP)
+        assert first_ctx.business_id != other_ctx.business_id
+        for n, user, group, name in ((117, ALICE, GROUP, "Кружка"), (118, OTHER, OTHER_GROUP, "Латте")):
+            clarification = posted(await feed(message(n, user, group, f"добавь 1 {name}")))
+            assert "название или SKU" in clarification.text
+        assert await order_service.get_active(first_ctx) is None
+        assert await order_service.get_active(other_ctx) is None
+
+        await feed(message(119, ALICE, GROUP, "добавь 1 Латте"))
+        await feed(message(120, OTHER, OTHER_GROUP, "добавь 1 Кружка"))
+        first_order = await order_service.get_active(first_ctx)
+        second_order = await order_service.get_active(other_ctx)
+        assert first_order.total.amount_minor == 25050
+        assert second_order.total.amount_minor == 59000
+        assert first_order.id != second_order.id
+
+        review = button(posted(await feed(message(121, OTHER, OTHER_GROUP, "/order"))))
+        confirm = button(posted(await feed(callback(122, OTHER, OTHER_GROUP, review))))
+        await feed(callback(123, OTHER, OTHER_GROUP, confirm))
+        payment = posted(await feed(message(124, OTHER, OTHER.id, "/pay")))
+        assert "недоступно" in payment.text and "payments.invalid" not in payment.text
+
+        async with aiosqlite.connect(path) as connection:
+            assert await connection.execute_fetchall(
+                "SELECT payment_mode, connection_ref FROM business_payment_configs WHERE business_id = ?",
+                (str(other_ctx.business_id),),
+            ) == [("mcp", "demo_mcp")]
+            assert await connection.execute_fetchall("SELECT count(*) FROM payments") == [(0,)]

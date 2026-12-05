@@ -17,7 +17,9 @@ from app.payments.mock import MockPaymentProvider
 async def _poll(settings: Settings, token: str, extractor: IntentExtractor) -> None:
     repository = Repository(settings.database_path)
     await repository.initialize()
-    dispatcher = build_dispatcher(repository, extractor, MockPaymentProvider())
+    dispatcher = build_dispatcher(
+        repository, extractor, MockPaymentProvider(), mcp_connection_refs=settings.mcp_connection_refs,
+    )
     async with Bot(token) as bot:
         await dispatcher.start_polling(
             bot, allowed_updates=dispatcher.resolve_used_update_types(), handle_as_tasks=False, close_bot_session=False,

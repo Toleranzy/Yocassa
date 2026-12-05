@@ -173,6 +173,9 @@ class PaymentService:
             raise InvalidTransition("The order is already paid.")
         if order.version != expected_version:
             raise Conflict("Order version has changed.")
+        mode, connection_ref = await transaction.get_payment_configuration()
+        if mode != self._provider.mode or (connection_ref is not None and connection_ref != self._provider.connection_ref):
+            raise ProviderUnavailable("The configured payment mode is unavailable.")
 
         amount = Money(sum(allocation.amount.amount_minor for allocation in chosen), order.total.currency)
         if amount.amount_minor == 0:
