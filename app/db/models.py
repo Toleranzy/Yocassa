@@ -42,7 +42,9 @@ class Money:
     def __post_init__(self) -> None:
         if type(self.amount_minor) is not int or not 0 <= self.amount_minor < 2**63:
             raise InvalidInput("Amount must be a non-negative SQLite integer.")
-        if len(self.currency) != 3 or any(letter not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" for letter in self.currency):
+        if len(self.currency) != 3 or not (
+            self.currency.isascii() and self.currency.isalpha() and self.currency.isupper()
+        ):
             raise InvalidInput("Currency must be a three-letter uppercase code.")
 
 

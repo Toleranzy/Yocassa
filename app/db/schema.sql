@@ -29,6 +29,7 @@ CREATE TABLE business_members (
     business_id TEXT NOT NULL REFERENCES businesses (id),
     telegram_user_id INTEGER NOT NULL REFERENCES users (telegram_user_id),
     role TEXT NOT NULL CHECK (role IN ('owner', 'manager', 'participant')),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
     PRIMARY KEY (business_id, telegram_user_id)
 ) STRICT;
 
