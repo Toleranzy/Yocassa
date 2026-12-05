@@ -1,6 +1,6 @@
 # Контракты приложения
 
-В T01 согласованы типы и интерфейсы для T02–T10. Реализованы репозиторий SQLite и сервис каталога. Все сигнатуры используют Python 3.11. Параметры после `*` передаются по имени, методы с I/O асинхронны. Обозначение `UUID` относится к внутренним ID, а `int` в полях Telegram — к идентификаторам платформы. Время хранится в UTC.
+В T01 согласованы типы и интерфейсы для T02–T10. Реализованы репозиторий SQLite, сервис каталога и сервис заказов. Все сигнатуры используют Python 3.11. Параметры после `*` передаются по имени, методы с I/O асинхронны. Обозначение `UUID` относится к внутренним ID, а `int` в полях Telegram — к идентификаторам платформы. Время хранится в UTC.
 
 ## Контекст и ошибки — `app/contracts.py`
 
@@ -17,34 +17,39 @@ DTO заказа:
 
 | Тип | Поля |
 | --- | --- |
-| `OrderDTO` | `id: UUID`, `business_id: UUID`, `chat_id: int`, `status: OrderStatus`, `version: int`, `total: Money`, `items: tuple[OrderItemDTO, ...]`, `participants: tuple[ParticipantDTO, ...]` |
+| `OrderDTO` | `id: UUID`, `business_id: UUID`, `chat_id: int`, `status: OrderStatus`, `version: int`, `total: Money`, `items: tuple[OrderItemDTO, ...]`, `participants: tuple[ParticipantDTO, ...]`. Доли по снимкам доступны в вычисляемом `beneficiary_totals: dict[int, Money]`. |
 | `OrderItemDTO` | `id: UUID`, `catalog_item_id: UUID`, `beneficiary_id: int`, `name_snapshot: str`, `unit_price_snapshot: Money`, `quantity: int`, `notes: str` |
 | `ParticipantDTO` | `user_id: int`, `display_name: str`, `status: ParticipantStatus` |
-| `AllocationDTO` | `id: UUID`, `order_id: UUID`, `order_item_id: UUID`, `beneficiary_id: int`, `payer_id: int`, `amount: Money` |
+| `AllocationDTO` | `id: UUID`, `order_id: UUID`, `order_item_id: UUID`, `beneficiary_id: int`, `payer_id: int`, `amount: Money`, `quantity: int` |
 | `AddItem` | `catalog_item_id: UUID`, `beneficiary_id: int`, `quantity: int`, `notes: str` |
 | `ChangeItem` | `item_id: UUID`, `quantity: int\|None`, `catalog_item_id: UUID\|None`, `notes: str\|None`, `beneficiary_id: int\|None` |
 | `RemoveItem` | `item_id: UUID` |
+| `TransferItem` | `item_id: UUID`, `beneficiary_id: int`, `quantity: int` |
+| `RemoveParticipant` | `beneficiary_id: int` |
 
-`None` в `ChangeItem` означает сохранить поле. Количество положительное, удаление отдельной командой. При смене товара или добавлении позиции сервис берёт цену и название из каталога, при изменении количества сохраняет снимок.
+`OrderEdit` из `app/orders/commands.py` включает пять перечисленных команд изменения. `None` в `ChangeItem` означает сохранить поле. Количество положительное. При смене товара или добавлении позиции сервис берёт цену и название активного товара из каталога. При изменении количества или переносе сохраняет снимок. Частичный перенос оставляет исходную строку и создаёт новую для получателя. Удаление последней позиции участника помечает его отменённым, а новое добавление возвращает статус `pending`.
 
 ```python
 async def create(ctx: TenantContext, *, key: RequestKey) -> OrderDTO: ...
 async def get(ctx: TenantContext, order_id: UUID) -> OrderDTO: ...
-async def edit(ctx: TenantContext, order_id: UUID, edit: AddItem | ChangeItem | RemoveItem,
+async def history(ctx: TenantContext, order_id: UUID) -> tuple[OrderEvent, ...]: ...
+async def allocations(ctx: TenantContext, order_id: UUID) -> tuple[AllocationDTO, ...]: ...
+async def edit(ctx: TenantContext, order_id: UUID, edit: OrderEdit,
                *, expected_version: int, key: RequestKey) -> OrderDTO: ...
 async def request_confirmation(ctx: TenantContext, order_id: UUID,
                                *, expected_version: int, key: RequestKey) -> OrderDTO: ...
 async def confirm(ctx: TenantContext, order_id: UUID,
-                  *, expected_version: int, key: RequestKey) -> OrderDTO: ...
+                  *, expected_version: int, key: RequestKey,
+                  payer_by_beneficiary: Mapping[int, int] | None = None) -> OrderDTO: ...
 async def cancel_unpaid(ctx: TenantContext, order_id: UUID,
                         *, expected_version: int, key: RequestKey) -> OrderDTO: ...
 ```
 
-- `create` требует активной привязки группы. Один активный заказ на привязанный чат, повтор с новым ключом при активном заказе даёт `Conflict`. Участник меняет свою долю, менеджер — любые доли. Перенос к другому получателю требует полномочий менеджера. Для подтверждения и отмены общего заказа нужна роль менеджера.
+- `OrderService(repository)` сверяет активное членство, привязку чата и принадлежность заказа чату при каждом вызове, включая повтор команды. Один активный заказ на привязанный чат, повтор создания с новым ключом даёт `Conflict`. Участник меняет свою долю, менеджер или владелец — любые доли. Перенос к другому получателю, запрос подтверждения, подтверждение и отмена общего заказа требуют роли менеджера или владельца.
 - `draft → collecting → awaiting_confirmation → confirmed → partially_paid → paid`. Из `confirmed` возможен переход сразу в `paid`. Правка в `awaiting_confirmation` возвращает заказ в `collecting` и делает старое подтверждение недействительным. Пустой заказ нельзя передать на подтверждение.
 - До выставления счёта неоплаченный заказ можно перевести в терминальный `cancelled`. При выставленном счёте T09 использует отдельное событие корректировки, отменяет или сверяет старый счёт и, при необходимости, инициирует явно подтверждённый возврат. Непогашенные обязательства выделяются в новую ревизию со ссылкой на предыдущую. Старая сумма, снимки, получатель и плательщик сохраняются. Переход в `cancelled` разрешён после устранения неопределённости по открытым счетам и фиксации обязательств по возврату.
 - Статусы участника: `pending → invoiced → partially_paid → paid` с возможностью сразу перейти в `paid`. Отмена без платежа даёт `cancelled`. При возврате статус `refund_pending`, затем `refunded` для полного возврата доли либо `partially_refunded` для частичного. Статус вычисляется по allocations и их подтверждённым платежам/возвратам.
-- Сумма allocations подтверждённой версии равна сумме её позиций. Счёт закрепляет выбранные allocations за одним плательщиком, который может отличаться от получателей. Сумма счёта равна сумме закреплённых allocations. Одну allocation нельзя включить в два действующих счета или оплатить дважды. Истёкший/отменённый счёт освобождает закрепление только после окончательного статуса провайдера.
+- При подтверждении T04 записывает одну allocation на позицию по точному снимку цены и количества. По умолчанию плательщик — получатель. `payer_by_beneficiary` позволяет менеджеру указать другого активного участника бизнеса, в том числе одного плательщика за несколько человек. Само подтверждение фиксирует распределение, выставление счёта относится к T05. Сумма allocations равна сумме позиций. Счёт закрепляет выбранные allocations за одним плательщиком и равен их сумме. Одну allocation нельзя включить в два действующих счета или оплатить дважды. Истёкший/отменённый счёт освобождает закрепление только после окончательного статуса провайдера.
 - Тесты T04–T05: чужая доля, гонка подтверждений, повтор команды, фиксация цены, оплата за коллегу и отказ в повторном закреплении копеек.
 
 ## Хранение — `app/db/repository.py`
@@ -61,7 +66,13 @@ async def update_order(order: OrderDTO, *, expected_version: int) -> None: ...
 async def get_catalog_item(item_id: UUID) -> CatalogItemDTO: ...
 async def get_active_order(chat_id: int) -> OrderDTO | None: ...
 async def get_role(actor_id: int) -> Role | None: ...
+async def get_member_display_name(user_id: int) -> str: ...
+async def has_active_chat(chat_id: int) -> bool: ...
+async def has_order_payments(order_id: UUID) -> bool: ...
+async def insert_allocations(order: OrderDTO, allocations: tuple[AllocationDTO, ...]) -> None: ...
+async def get_allocations(order_id: UUID) -> tuple[AllocationDTO, ...]: ...
 async def append_event(event: OrderEvent) -> None: ...
+async def get_order_events(order_id: UUID) -> tuple[OrderEvent, ...]: ...
 ```
 
 `OrderEvent(order_id: UUID, business_id: UUID, actor_id: int, chat_id: int, source: Literal["telegram", "system"], event_type: str, payload: dict[str, JsonValue], occurred_at: datetime)`. Для системных событий используется actor_id бота. `JsonValue` — JSON-совместимое значение. `Role`: `owner`, `manager`, `participant`.

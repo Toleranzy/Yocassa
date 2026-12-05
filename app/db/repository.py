@@ -2,7 +2,7 @@ import json
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import timezone
+from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
 from unicodedata import normalize
@@ -12,6 +12,7 @@ import aiosqlite
 
 from app.contracts import Conflict, InvalidInput, NotFound
 from app.db.models import (
+    AllocationDTO,
     CatalogItemDTO,
     CommandResult,
     Money,
@@ -230,6 +231,92 @@ class UnitOfWork:
             (str(self._business_id), actor_id),
         )
         return Role(rows[0]["role"]) if rows else None
+
+    async def get_member_display_name(self, user_id: int) -> str:
+        rows = await self._connection.execute_fetchall(
+            """
+            SELECT users.display_name FROM business_members AS members
+            JOIN users ON users.telegram_user_id = members.telegram_user_id
+            WHERE members.business_id = ? AND members.telegram_user_id = ? AND members.enabled = 1
+            """,
+            (str(self._business_id), user_id),
+        )
+        if not rows:
+            raise NotFound("Active business member not found.")
+        return rows[0]["display_name"]
+
+    async def has_active_chat(self, chat_id: int) -> bool:
+        rows = await self._connection.execute_fetchall(
+            "SELECT 1 FROM business_chats WHERE business_id = ? AND telegram_chat_id = ? AND enabled = 1",
+            (str(self._business_id), chat_id),
+        )
+        return bool(rows)
+
+    async def has_order_payments(self, order_id: UUID) -> bool:
+        rows = await self._connection.execute_fetchall(
+            "SELECT 1 FROM payments WHERE business_id = ? AND order_id = ? LIMIT 1",
+            (str(self._business_id), str(order_id)),
+        )
+        return bool(rows)
+
+    async def insert_allocations(self, order: OrderDTO, allocations: tuple[AllocationDTO, ...]) -> None:
+        if order.business_id != self._business_id:
+            raise NotFound("Order not found.")
+        if any(allocation.order_id != order.id or allocation.amount.currency != order.total.currency
+               for allocation in allocations):
+            raise InvalidInput("Allocation does not belong to this order or currency.")
+        await self._connection.executemany(
+            """
+            INSERT INTO allocations
+                (business_id, order_id, id, order_item_id, beneficiary_id, payer_id, amount_minor, quantity)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                (
+                    str(self._business_id), str(order.id), str(allocation.id), str(allocation.order_item_id),
+                    allocation.beneficiary_id, allocation.payer_id,
+                    allocation.amount.amount_minor, allocation.quantity,
+                )
+                for allocation in allocations
+            ),
+        )
+
+    async def get_allocations(self, order_id: UUID) -> tuple[AllocationDTO, ...]:
+        rows = await self._connection.execute_fetchall(
+            """
+            SELECT allocations.id, order_item_id, beneficiary_id, payer_id, amount_minor, quantity, orders.currency
+            FROM allocations JOIN orders ON orders.business_id = allocations.business_id
+                                         AND orders.id = allocations.order_id
+            WHERE allocations.business_id = ? AND allocations.order_id = ?
+            ORDER BY order_item_id, allocations.id
+            """,
+            (str(self._business_id), str(order_id)),
+        )
+        return tuple(
+            AllocationDTO(
+                id=UUID(row["id"]), order_id=order_id, order_item_id=UUID(row["order_item_id"]),
+                beneficiary_id=row["beneficiary_id"], payer_id=row["payer_id"],
+                amount=Money(row["amount_minor"], row["currency"]), quantity=row["quantity"],
+            )
+            for row in rows
+        )
+
+    async def get_order_events(self, order_id: UUID) -> tuple[OrderEvent, ...]:
+        rows = await self._connection.execute_fetchall(
+            """
+            SELECT actor_id, chat_id, source, event_type, payload_json, occurred_at
+            FROM order_events WHERE business_id = ? AND order_id = ? ORDER BY event_id
+            """,
+            (str(self._business_id), str(order_id)),
+        )
+        return tuple(
+            OrderEvent(
+                order_id=order_id, business_id=self._business_id, actor_id=row["actor_id"],
+                chat_id=row["chat_id"], source=row["source"], event_type=row["event_type"],
+                payload=json.loads(row["payload_json"]), occurred_at=datetime.fromisoformat(row["occurred_at"]),
+            )
+            for row in rows
+        )
 
     async def get_active_order(self, chat_id: int) -> OrderDTO | None:
         rows = await self._connection.execute_fetchall(
