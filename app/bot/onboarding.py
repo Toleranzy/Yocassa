@@ -124,7 +124,10 @@ class SetupHandlers:
         if business.payment_mode == "mock":
             instructions = "Участники могут выполнить /join. Добавьте позицию, подтвердите заказ в /order и откройте /pay в личке."
         else:
-            instructions = "Участники могут выполнить /join. Настройка MCP сохранена. Выставление счетов станет доступно после подключения адаптера."
+            instructions = (
+                "Участники могут выполнить /join. Настройка MCP сохранена. "
+                "Для выставления счёта нужен токен этого подключения в окружении бота."
+            )
         await callback.message.answer(f"Бизнес «{business.name}» и прайс сохранены. {instructions}")
 
     async def join(self, message: Message, bot: Bot) -> None:

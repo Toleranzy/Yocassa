@@ -21,6 +21,7 @@ from app.onboarding.service import OnboardingService
 from app.orders.commands import RemoveParticipant
 from app.orders.service import OrderService
 from app.payments.base import OutcomeUnknown, PaymentDTO, PaymentStatus, ProviderUnavailable
+from app.payments.connections import PaymentConnections
 from app.payments.mock import MockPaymentProvider
 from app.payments.refunds import RefundService
 from app.payments.reminders import ReminderService
@@ -57,12 +58,15 @@ _ERRORS = {
 
 
 class TelegramBot:
-    def __init__(self, repository: Repository, extractor: IntentExtractor, provider: MockPaymentProvider) -> None:
+    def __init__(
+        self, repository: Repository, extractor: IntentExtractor, provider: MockPaymentProvider,
+        connections: PaymentConnections,
+    ) -> None:
         self.repository = repository
         self.extractor = extractor
         self.orders = OrderService(repository)
         self.resolver = OrderIntentResolver(CatalogService(repository), self.orders)
-        self.payments = PaymentService(repository, provider)
+        self.payments = PaymentService(repository, connections)
         self.provider = provider
 
     async def context(self, message: Message, actor_id: int, selected: int | None = None) -> TenantContext:
@@ -153,6 +157,11 @@ class TelegramBot:
         )
         if payment.status == PaymentStatus.CREATING:
             payment = await self.payments.refresh_payment(ctx, payment.id)
+        elif payment.mode == "mcp" and payment.status == PaymentStatus.PENDING:
+            try:
+                payment = await self.payments.refresh_payment(ctx, payment.id)
+            except (OutcomeUnknown, ProviderUnavailable):
+                await message.answer("Хранится последний известный статус. Проверьте /pay позже.")
         await self.send_payment(message, ctx, payment)
 
     async def cancel(self, message: Message, request_prefix: str) -> None:
@@ -242,12 +251,13 @@ class TelegramBot:
 
 def build_dispatcher(
     repository: Repository, extractor: IntentExtractor, provider: MockPaymentProvider,
-    *, mcp_connection_refs: Mapping[int, str] | None = None,
+    *, mcp_connection_refs: Mapping[int, str] | None = None, connections: PaymentConnections | None = None,
 ) -> Dispatcher:
-    handlers = TelegramBot(repository, extractor, provider)
+    connections = connections or PaymentConnections(provider)
+    handlers = TelegramBot(repository, extractor, provider, connections)
     setup = SetupHandlers(OnboardingService(repository, mcp_connection_refs=mcp_connection_refs))
     corrections = CorrectionHandlers(
-        repository, handlers.orders, handlers.payments, RefundService(repository, provider),
+        repository, handlers.orders, handlers.payments, RefundService(repository, connections),
         ReminderService(repository, handlers.payments),
     )
     router = Router()
