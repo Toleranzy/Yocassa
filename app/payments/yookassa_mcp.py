@@ -116,8 +116,8 @@ def _payment(payload: dict) -> ProviderPayment:
     status = PaymentStatus(payload["status"])
     if status not in {PaymentStatus.PENDING, PaymentStatus.SUCCEEDED, PaymentStatus.CANCELED}:
         raise ValueError("Unsupported payment state.")
-    if status == PaymentStatus.SUCCEEDED and payload.get("paid") is False:
-        raise ValueError("Conflicting provider payment state.")
+    if status == PaymentStatus.SUCCEEDED and payload.get("paid") is not True:
+        raise ValueError("A successful payment must have paid=true.")
     confirmation = payload.get("confirmation") or {}
     expiry = payload.get("expires_at")
     expires_at = datetime.fromisoformat(expiry) if expiry is not None else None

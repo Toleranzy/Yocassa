@@ -193,6 +193,20 @@ async def test_create_success_requires_explicit_status_lookup():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("paid", [None, False, "true", 1])
+async def test_lookup_rejects_success_without_a_boolean_paid_confirmation(paid):
+    observed = payment(status="succeeded", link=False)
+    if paid is None:
+        del observed["paid"]
+    else:
+        observed["paid"] = paid
+    server = SyntheticServer(response=lambda _name, _arguments: {"content": [], "structuredContent": observed})
+
+    with pytest.raises(ProviderUnavailable):
+        await server.provider().get_payment("fixture-payment")
+
+
+@pytest.mark.asyncio
 async def test_reconciliation_matches_reference_on_later_page_and_absence_stays_unknown():
     def respond(name, arguments):
         assert name == "get_payments_list"
@@ -272,9 +286,11 @@ async def test_payment_service_applies_only_the_mcp_connection_for_this_business
     def respond(name, args):
         if name == "create_payment":
             first_request.update(args)
+        paid = name == "get_payment"
         response = {
             "id": "routing-payment", "description": first_request["description"], "amount": first_request["amount"],
-            "status": "succeeded" if name == "get_payment" else "pending",
+            "status": "succeeded" if paid else "pending",
+            "paid": paid,
             "confirmation": {"confirmation_url": "https://yookassa.ru/checkout/fixture"},
         }
         return {"content": [], "structuredContent": response}
