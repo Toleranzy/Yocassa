@@ -74,6 +74,25 @@ class RefundStore:
         )
         return {UUID(row["allocation_id"]): row["amount_minor"] for row in rows}
 
+    async def pending_in_chat(self, chat_id: int) -> tuple[UUID, ...]:
+        rows = await self._connection.execute_fetchall(
+            """
+            SELECT refunds.id FROM refunds
+            JOIN orders ON orders.business_id = refunds.business_id AND orders.id = refunds.order_id
+            WHERE refunds.business_id = ? AND orders.chat_id = ?
+              AND refunds.status IN ('awaiting_approval', 'submitting', 'pending')
+            ORDER BY refunds.id
+            """,
+            (self._business, chat_id),
+        )
+        return tuple(UUID(row["id"]) for row in rows)
+
+    async def decline(self, refund_id: UUID) -> None:
+        await self._connection.execute(
+            "UPDATE refunds SET status = 'failed' WHERE business_id = ? AND id = ? AND status = 'awaiting_approval'",
+            (self._business, str(refund_id)),
+        )
+
     async def reserved_amounts(self, payment_id: UUID) -> dict[UUID, int]:
         rows = await self._connection.execute_fetchall(
             """

@@ -78,10 +78,8 @@ class OrderIntentResolver:
         if len(matches) != 1:
             return clarification(
                 locale,
-                ru="Уточните, какую позицию из вашей части заказа нужно изменить. "
-                   "Команда /items покажет номера строк. Например, «измени #ID на 3» или «убери #ID».",
-                en="Specify a line from your own share. Use /items to see line IDs, "
-                   "then say “change #ID to 3” or “remove #ID”.",
+                ru="Откройте «Моя корзина» и выберите строку, которую нужно изменить или удалить.",
+                en="Open your cart and choose the line to edit or remove.",
             )
         item_id = matches[0].id
         edit = ChangeItem(item_id=item_id, quantity=intent.quantity) if isinstance(intent, ChangeIntent) else RemoveItem(item_id)

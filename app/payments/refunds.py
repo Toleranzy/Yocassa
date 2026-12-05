@@ -1,13 +1,13 @@
 import asyncio
 import json
 import sqlite3
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import cast
 from uuid import UUID, uuid4
 
 from app.contracts import Conflict, Forbidden, InvalidInput, InvalidTransition, NotFound, RequestKey, TenantContext
-from app.db.models import OrderEvent, Role
+from app.db.models import AllocationDTO, Money, OrderEvent, Role
 from app.db.payments import PaymentRecord
 from app.db.refunds import RefundRecord
 from app.db.repository import Repository, UnitOfWork
@@ -26,6 +26,14 @@ _REQUEST = "refund.request"
 _APPROVE = "refund.approve"
 _PAID = {PaymentStatus.SUCCEEDED, PaymentStatus.PARTIALLY_REFUNDED, PaymentStatus.REFUNDED}
 _ACTIVE = {RefundStatus.SUBMITTING, RefundStatus.PENDING}
+
+
+@dataclass(frozen=True)
+class RefundDetails:
+    refund: RefundDTO
+    payer_name: str
+    reason: str
+    available: bool
 
 
 async def _check_balance(
@@ -76,6 +84,52 @@ class RefundService:
         self._repository = repository
         self._provider = provider
         self._timeout = timeout
+
+    async def refundable_splits(self, ctx: TenantContext, payment_id: UUID) -> tuple[tuple[AllocationDTO, Money], ...]:
+        async with self._repository.transaction(ctx.business_id, write=False) as transaction:
+            await require_chat_member(transaction, ctx)
+            payment = (await transaction.payments.get(payment_id)).payment
+            await get_chat_order(transaction, ctx, payment.order_id)
+            if payment.payer_id != ctx.actor_id:
+                raise Forbidden("Only the original payer can open this refund form.")
+            if payment.mode == "mcp":
+                raise ProviderUnavailable("This MCP connection does not support creating refunds.")
+            if payment.status not in _PAID:
+                raise InvalidTransition("A refund requires a settled invoice.")
+            allocations = await transaction.get_allocations(payment.order_id)
+            reserved = await transaction.refunds.reserved_amounts(payment_id)
+            return tuple(
+                (a, Money(a.amount.amount_minor - reserved.get(a.id, 0), a.amount.currency))
+                for a in allocations if a.id in payment.allocation_ids and a.amount.amount_minor > reserved.get(a.id, 0)
+            )
+
+    async def pending_in_chat(self, ctx: TenantContext) -> tuple[UUID, ...]:
+        async with self._repository.transaction(ctx.business_id, write=False) as transaction:
+            await require_chat_member(transaction, ctx, manager=True)
+            return await transaction.refunds.pending_in_chat(ctx.chat_id)
+
+    async def details(self, ctx: TenantContext, refund_id: UUID, *, manager: bool = False) -> RefundDetails:
+        async with self._repository.transaction(ctx.business_id, write=False) as transaction:
+            record, payment = await self._read(transaction, ctx, refund_id, manager=manager)
+            order = await get_chat_order(transaction, ctx, payment.payment.order_id)
+            payer_id = payment.payment.payer_id
+            names = await transaction.list_member_names()
+            fallback = next((person.display_name for person in order.participants if person.user_id == payer_id), "Плательщик")
+            return RefundDetails(record.refund, names.get(payer_id, fallback), record.reason, payment.payment.mode == "mock")
+
+    async def decline_refund(self, ctx: TenantContext, refund_id: UUID) -> RefundDTO:
+        async with self._repository.transaction(ctx.business_id) as transaction:
+            record, payment = await self._read(transaction, ctx, refund_id, manager=True)
+            if record.refund.status == RefundStatus.AWAITING_APPROVAL:
+                await transaction.refunds.decline(refund_id)
+                await transaction.append_event(OrderEvent(
+                    payment.payment.order_id, ctx.business_id, ctx.actor_id, ctx.chat_id,
+                    "telegram", "refund.declined", {"refund_id": str(refund_id)}, datetime.now(timezone.utc),
+                ))
+                return (await transaction.refunds.get(refund_id)).refund
+            if record.refund.status != RefundStatus.FAILED:
+                raise Conflict("The refund has already been processed.")
+            return record.refund
 
     async def request_refund(
         self, ctx: TenantContext, payment_id: UUID, splits: tuple[RefundSplit, ...],
