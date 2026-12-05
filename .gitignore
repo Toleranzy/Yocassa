@@ -1,0 +1,25 @@
+# Локальная конфигурация и ключи
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Локальные данные SQLite
+/data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+build/
+dist/
+*.egg-info/
