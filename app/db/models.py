@@ -96,6 +96,26 @@ class OrderDTO:
     items: tuple[OrderItemDTO, ...] = ()
     participants: tuple[ParticipantDTO, ...] = ()
 
+    @property
+    def beneficiary_totals(self) -> dict[int, Money]:
+        shares: dict[int, int] = {}
+        for item in self.items:
+            shares[item.beneficiary_id] = (
+                shares.get(item.beneficiary_id, 0) + item.quantity * item.unit_price_snapshot.amount_minor
+            )
+        return {beneficiary: Money(amount, self.total.currency) for beneficiary, amount in shares.items()}
+
+
+@dataclass(frozen=True)
+class AllocationDTO:
+    id: UUID
+    order_id: UUID
+    order_item_id: UUID
+    beneficiary_id: int
+    payer_id: int
+    amount: Money
+    quantity: int
+
 
 @dataclass(frozen=True)
 class OrderEvent:

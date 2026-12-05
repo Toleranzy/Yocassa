@@ -34,3 +34,7 @@ class Forbidden(Exception):
 
 class Conflict(Exception):
     """A write conflicts with the current state."""
+
+
+class InvalidTransition(Exception):
+    """The operation is unavailable in the current state."""
