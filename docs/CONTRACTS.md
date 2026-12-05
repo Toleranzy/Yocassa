@@ -1,6 +1,6 @@
 # Контракты приложения
 
-В T01 согласованы типы и интерфейсы для T02–T10. Реализованы репозиторий SQLite, каталог, сервис заказов и тестовые платежи. Все сигнатуры используют Python 3.11. Параметры после `*` передаются по имени, методы с I/O асинхронны. Обозначение `UUID` относится к внутренним ID, а `int` в полях Telegram — к идентификаторам платформы. Время хранится в UTC.
+В T01 согласованы типы и интерфейсы для T02–T10. Реализованы репозиторий SQLite, каталог, заказы, тестовые платежи и извлечение намерений. Все сигнатуры используют Python 3.11. Параметры после `*` передаются по имени, методы с I/O асинхронны. Обозначение `UUID` относится к внутренним ID, а `int` в полях Telegram — к идентификаторам платформы. Время хранится в UTC.
 
 ## Контекст и ошибки — `app/contracts.py`
 
@@ -32,6 +32,7 @@ DTO заказа:
 ```python
 async def create(ctx: TenantContext, *, key: RequestKey) -> OrderDTO: ...
 async def get(ctx: TenantContext, order_id: UUID) -> OrderDTO: ...
+async def get_active(ctx: TenantContext) -> OrderDTO | None: ...
 async def history(ctx: TenantContext, order_id: UUID) -> tuple[OrderEvent, ...]: ...
 async def allocations(ctx: TenantContext, order_id: UUID) -> tuple[AllocationDTO, ...]: ...
 async def edit(ctx: TenantContext, order_id: UUID, edit: OrderEdit,
@@ -92,6 +93,8 @@ async def confirm_import(ctx: TenantContext, preview_id: UUID, *,
                          key: RequestKey) -> ImportResult: ...
 async def search(ctx: TenantContext, query: str, *, limit: int = 5) -> tuple[CatalogItemDTO, ...]: ...
 async def extract(text: str, *, locale: str) -> IntentResult: ...
+async def resolve(ctx: TenantContext, intent: IntentResult, *, locale: str,
+                  order_id: UUID | None = None) -> ProposedEdit | Clarify | NoIntent: ...
 ```
 
 - `CatalogItemDTO(id: UUID, business_id: UUID, sku: str, name: str, description: str, price: Money, active: bool, unit: str = "")`, SKU уникален внутри бизнеса. `ImportPreview(id: UUID, rows: tuple[ImportRow, ...], errors: tuple[RowError, ...])`. `ImportRow(sku: str, name: str, description: str, price: Money, active: bool, unit: str = "")`. `RowError(line: int, field: str, message: str)`. `ImportResult(inserted: int, updated: int)`.
@@ -99,7 +102,9 @@ async def extract(text: str, *, locale: str) -> IntentResult: ...
 - Владелец или менеджер получает предпросмотр. Только предпросмотр без ошибок сохраняется в SQLite и доступен тому же автору в том же бизнесе. Подтверждение атомарно обновляет товары по SKU, сохраняя их ID, записывает результат команды и удаляет предпросмотр. Повтор подтверждения с тем же ключом и автором возвращает сохранённый результат. Устаревшая валюта или новая нагрузка под тем же ключом дают `Conflict`. Чужой, отклонённый или уже использованный с другим ключом предпросмотр даёт `NotFound`. Сервис проверяет действующую роль при каждом запросе.
 - Поиск доступен активным участникам бизнеса и возвращает активных кандидатов. Порядок стабилен: точный SKU с учётом регистра, точное нормализованное название, затем вхождение в название. Нормализация применяет NFKC, Unicode casefold и свёртку пробельных символов. При равном ранге сортировка по SKU. Не найдено — пустой кортеж. Несколько подходящих товаров требуют выбора пользователя.
 - `IntentResult` — строго валидируемое объединение `AddIntent(query: str, quantity: int, notes: str)`, `ChangeIntent(item_query: str, quantity: int)`, `RemoveIntent(item_query: str)`, `Clarify(question: str)` и `NoIntent`. Дискриминатор `kind`: `add\|change\|remove\|clarify\|none`, дополнительные поля запрещены. Неизвестный SKU, невалидные аргументы и конфликт намерений ведут к уточнению или `NoIntent` без мутации. Цены, получатель, права, состояния и финансовые действия определяются приложением после проверки. При недоступном LLM возвращается ошибка доступности, а не синтетическая операция.
-- Тесты T03/T06: два каталога, дубли SKU, неверная цена, неоднозначность, неизвестные поля схемы, попытка навязать цену и платёж через сообщение.
+- `IntentExtractor` из `app/ai/agent.py` принимает один вызов инструмента. Его аргументы проверяются локально без приведения типов. Название или SKU и непустые примечания должны встречаться в исходном сообщении. Для неполных или нескольких вызовов приложение формулирует собственный вопрос. `IntentProviderUnavailable` означает сбой HTTP, таймаут или повреждённый ответ. Настройки `YOCASSA_LLM_PROVIDER`, `YOCASSA_LLM_MODEL` и `YOCASSA_LLM_API_KEY` читаются из окружения и `.env`. В OpenAI передаются текст сообщения и локаль в роли пользователя, а список функций и системные правила передаются отдельно.
+- `OrderIntentResolver` из `app/ai/resolver.py` проверяет активный чат и членство через сервис заказа. `add` выбирает точный SKU или единственное точное нормализованное название в активном каталоге. `change` и `remove` выбирают единственный точный снимок названия среди позиций вызывающего участника. Результат `ProposedEdit(edit: AddItem | ChangeItem | RemoveItem, order_id: UUID | None, expected_version: int | None)` содержит серверные идентификаторы и ожидаемую версию. При отсутствии активного заказа добавление возвращает пустые ID и версию. Применение команды остаётся за вызывающим приложением и повторно проверяется сервисом заказов.
+- Тесты T03/T06: изолированные каталоги, дубли SKU, неверная цена, неоднозначность, неизвестные поля схемы, попытка навязать цену или платёж, сбой провайдера и отсутствие записи в SQLite при распознавании.
 
 ## Платёжный сервис и адаптер — `app/payments/service.py`, `app/payments/base.py`
 

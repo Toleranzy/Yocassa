@@ -5,11 +5,11 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
-from unicodedata import normalize
 from uuid import UUID
 
 import aiosqlite
 
+from app.catalog.search import normalize_catalog_name
 from app.contracts import Conflict, InvalidInput, NotFound
 from app.db.models import (
     AllocationDTO,
@@ -28,10 +28,6 @@ from app.db.payments import PaymentStore
 
 
 _MIGRATIONS = ("schema.sql", "catalog_imports.sql")
-
-
-def _normalize_catalog_name(value: str) -> str:
-    return " ".join(normalize("NFKC", value).casefold().split())
 
 
 class Repository:
@@ -129,11 +125,11 @@ class UnitOfWork:
         )
 
     async def search_catalog(self, query: str, *, limit: int) -> tuple[CatalogItemDTO, ...]:
-        name_query = _normalize_catalog_name(query)
+        name_query = normalize_catalog_name(query)
         if not name_query:
             return ()
         await self._connection.create_function(
-            "normalize_catalog_name", 1, _normalize_catalog_name, deterministic=True
+            "normalize_catalog_name", 1, normalize_catalog_name, deterministic=True
         )
         rows = await self._connection.execute_fetchall(
             """
