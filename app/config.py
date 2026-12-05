@@ -1,8 +1,20 @@
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, StringConstraints
+from pydantic import AfterValidator, Field, SecretStr, StringConstraints
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+ConnectionAlias = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,63}$")]
+MCPTokenVariable = Annotated[str, StringConstraints(pattern=r"^YOOKASSA_MCP_[A-Z0-9_]*TOKEN$")]
+
+
+def _https_return_url(value: str) -> str:
+    parsed = urlsplit(value)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Payment return URL must be an HTTPS URL.")
+    return value
 
 
 class Settings(BaseSettings):
@@ -21,5 +33,7 @@ class Settings(BaseSettings):
     telegram_bot_token: SecretStr | None = None
     mcp_connection_refs: dict[
         Annotated[int, Field(ge=-(2**63), lt=0)],
-        Annotated[str, StringConstraints(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,63}$")],
+        ConnectionAlias,
     ] = Field(default_factory=dict)
+    mcp_token_vars: dict[ConnectionAlias, MCPTokenVariable] = Field(default_factory=dict)
+    mcp_return_urls: dict[ConnectionAlias, Annotated[str, AfterValidator(_https_return_url)]] = Field(default_factory=dict)

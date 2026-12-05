@@ -3,6 +3,7 @@ import json
 import sqlite3
 from dataclasses import asdict
 from datetime import datetime, timezone
+from typing import cast
 from uuid import UUID, uuid4
 
 from app.contracts import Conflict, Forbidden, InvalidInput, InvalidTransition, NotFound, RequestKey, TenantContext
@@ -16,6 +17,7 @@ from app.payments.base import (
     PaymentCapability, PaymentStatus, ProviderRefund, ProviderUnavailable,
     RefundDTO, RefundProvider, RefundSplit, RefundStatus,
 )
+from app.payments.connections import PaymentConnections, select_provider
 from app.payments.service import apply_order_payment_status
 
 
@@ -67,7 +69,9 @@ async def _save_command(
 
 
 class RefundService:
-    def __init__(self, repository: Repository, provider: RefundProvider, *, timeout: float = 10) -> None:
+    def __init__(
+        self, repository: Repository, provider: RefundProvider | PaymentConnections, *, timeout: float = 25,
+    ) -> None:
         self._repository = repository
         self._provider = provider
         self._timeout = timeout
@@ -116,13 +120,11 @@ class RefundService:
             record, _ = await self._read(transaction, ctx, refund_id)
             return record.refund
 
-    def _provider_id(self, payment: PaymentRecord) -> str:
-        if (
-            payment.payment.provider_payment_id is None or payment.payment.mode != self._provider.mode
-            or payment.connection_ref != self._provider.connection_ref
-        ):
+    def _connection(self, payment: PaymentRecord) -> tuple[RefundProvider, str]:
+        if payment.payment.provider_payment_id is None:
             raise ProviderUnavailable("The original payment connection is unavailable.")
-        return payment.payment.provider_payment_id
+        provider = select_provider(self._provider, payment.payment.mode, payment.connection_ref)
+        return cast(RefundProvider, provider), payment.payment.provider_payment_id
 
     async def approve_refund(self, ctx: TenantContext, refund_id: UUID, *, key: RequestKey) -> RefundDTO:
         payload = json.dumps(str(refund_id))
@@ -131,7 +133,9 @@ class RefundService:
             cached = await _replay(transaction, ctx, _APPROVE, key, payload)
             if cached is not None or record.refund.status != RefundStatus.AWAITING_APPROVAL:
                 return record.refund
-            provider_id = self._provider_id(payment)
+            provider, provider_id = self._connection(payment)
+            if provider.mode == "mcp":
+                raise ProviderUnavailable("YooKassa MCP does not support creating refunds.")
             amounts = await transaction.refunds.requested_amounts(refund_id)
             await _check_balance(transaction, payment, amounts, actor_id=ctx.actor_id, role=Role.MANAGER)
             request = CreateRefundRequest(refund_id, provider_id, record.refund.amount, record.reason)
@@ -144,9 +148,9 @@ class RefundService:
 
         try:
             async with asyncio.timeout(self._timeout):
-                if PaymentCapability.REFUND not in await self._provider.capabilities():
+                if PaymentCapability.REFUND not in await provider.capabilities():
                     raise ProviderUnavailable("This provider cannot create a refund.")
-                observed = await self._provider.refund(request, idempotency_key=provider_key)
+                observed = await provider.refund(request, idempotency_key=provider_key)
         except ProviderUnavailable:
             await self._record(ctx, refund_id, None)
             raise
@@ -164,14 +168,14 @@ class RefundService:
             record, payment = await self._read(transaction, ctx, refund_id)
         if record.refund.status not in _ACTIVE:
             return record.refund
-        self._provider_id(payment)
+        provider, _ = self._connection(payment)
         try:
             async with asyncio.timeout(self._timeout):
-                capabilities = await self._provider.capabilities()
+                capabilities = await provider.capabilities()
                 if record.refund.provider_refund_id and PaymentCapability.GET_REFUND in capabilities:
-                    result = Found(await self._provider.get_refund(record.refund.provider_refund_id))
+                    result = Found(await provider.get_refund(record.refund.provider_refund_id))
                 elif record.key and PaymentCapability.RECONCILE_REFUND in capabilities:
-                    result = await self._provider.reconcile(FinancialOperation.REFUND, idempotency_key=record.key)
+                    result = await provider.reconcile(FinancialOperation.REFUND, idempotency_key=record.key)
                 else:
                     raise OutcomeUnknown("The provider cannot reconcile this refund.")
         except (TimeoutError, ProviderUnavailable) as error:

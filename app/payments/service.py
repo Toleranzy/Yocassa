@@ -26,6 +26,7 @@ from app.payments.base import (
     ProviderUnavailable,
     ReceiptLine,
 )
+from app.payments.connections import PaymentConnections, select_provider
 
 
 _ISSUE_OPERATION = "payment.issue"
@@ -122,7 +123,9 @@ async def apply_order_payment_status(transaction: UnitOfWork, order: OrderDTO) -
 
 
 class PaymentService:
-    def __init__(self, repository: Repository, provider: PaymentProvider, *, timeout: float = 10) -> None:
+    def __init__(
+        self, repository: Repository, provider: PaymentProvider | PaymentConnections, *, timeout: float = 25,
+    ) -> None:
         self._repository = repository
         self._provider = provider
         self._timeout = timeout
@@ -186,20 +189,19 @@ class PaymentService:
         if order.version != expected_version:
             raise Conflict("Order version has changed.")
         mode, connection_ref = await transaction.get_payment_configuration()
-        if mode != self._provider.mode or (connection_ref is not None and connection_ref != self._provider.connection_ref):
-            raise ProviderUnavailable("The configured payment mode is unavailable.")
+        provider = select_provider(self._provider, mode, connection_ref)
 
         amount = Money(sum(allocation.amount.amount_minor for allocation in chosen), order.total.currency)
         if amount.amount_minor == 0:
             raise InvalidInput("No invoice is needed for a zero payment.")
         payment = PaymentDTO(
             id=uuid4(), order_id=order.id, payer_id=ctx.actor_id, allocation_ids=selection,
-            mode=self._provider.mode, status=PaymentStatus.CREATING, amount=amount,
+            mode=provider.mode, status=PaymentStatus.CREATING, amount=amount,
         )
         request = _invoice_request(payment, order, chosen)
         request_json = json.dumps(asdict(request), default=str)
         await transaction.payments.prepare(
-            payment, connection_ref=self._provider.connection_ref,
+            payment, connection_ref=provider.connection_ref,
             idempotency_key=f"invoice:{payment.id}", request_json=request_json,
         )
         return await transaction.payments.get(payment.id)
@@ -220,14 +222,14 @@ class PaymentService:
                 return _visible_payment(payment, ctx.actor_id)
             return await self._submit(ctx, payment_id)
 
-        self._check_provider(record)
+        provider = self._provider_for(record)
         try:
             async with asyncio.timeout(self._timeout):
-                capabilities = await self._provider.capabilities()
+                capabilities = await provider.capabilities()
                 if payment.provider_payment_id is not None and PaymentCapability.GET_PAYMENT in capabilities:
-                    result = Found(await self._provider.get_payment(payment.provider_payment_id))
+                    result = Found(await provider.get_payment(payment.provider_payment_id))
                 elif PaymentCapability.RECONCILE_PAYMENT in capabilities:
-                    result = await self._provider.reconcile(
+                    result = await provider.reconcile(
                         FinancialOperation.CREATE_PAYMENT, idempotency_key=record.idempotency_key,
                     )
                 else:
@@ -252,7 +254,7 @@ class PaymentService:
             return _visible_payment(record.payment, ctx.actor_id)
         if record.payment.status != PaymentStatus.PENDING:
             raise InvalidTransition("A settled invoice must use the refund workflow.")
-        self._check_provider(record)
+        provider = self._provider_for(record)
         # A previous cancellation may have succeeded despite a lost response.
         payment = await self.refresh_payment(ctx, payment_id)
         if payment.status in (PaymentStatus.CANCELED, PaymentStatus.EXPIRED):
@@ -263,23 +265,21 @@ class PaymentService:
             await require_chat_member(transaction, ctx, manager=True)
         try:
             async with asyncio.timeout(self._timeout):
-                if PaymentCapability.CANCEL_PAYMENT not in await self._provider.capabilities():
+                if PaymentCapability.CANCEL_PAYMENT not in await provider.capabilities():
                     raise ProviderUnavailable("This provider cannot cancel an invoice.")
-                provider = cast(CancellablePaymentProvider, self._provider)
-                observation = await provider.cancel_payment(payment.provider_payment_id)
+                observation = await cast(CancellablePaymentProvider, provider).cancel_payment(payment.provider_payment_id)
         except TimeoutError:
             raise OutcomeUnknown("Check the provider status before repeating cancellation.") from None
         await self._record_observation(ctx.business_id, payment_id, observation)
         return await self.get_payment(ctx, payment_id)
 
-    def _check_provider(self, record: PaymentRecord) -> None:
-        if record.payment.mode != self._provider.mode or record.connection_ref != self._provider.connection_ref:
-            raise ProviderUnavailable("This invoice belongs to another payment connection.")
+    def _provider_for(self, record: PaymentRecord) -> PaymentProvider:
+        return select_provider(self._provider, record.payment.mode, record.connection_ref)
 
     async def _submit(self, ctx: TenantContext, payment_id: UUID) -> PaymentDTO:
         async with self._repository.transaction(ctx.business_id) as transaction:
             record = await _read_payment(transaction, ctx, payment_id, payer_only=True)
-            self._check_provider(record)
+            provider = self._provider_for(record)
             if not await transaction.payments.claim(payment_id):
                 return record.payment
             if record.request_json is None:
@@ -288,9 +288,9 @@ class PaymentService:
 
         try:
             async with asyncio.timeout(self._timeout):
-                if PaymentCapability.CREATE_PAYMENT not in await self._provider.capabilities():
+                if PaymentCapability.CREATE_PAYMENT not in await provider.capabilities():
                     raise ProviderUnavailable("This provider cannot create a payment.")
-                observed = await self._provider.create_payment(request, idempotency_key=record.idempotency_key)
+                observed = await provider.create_payment(request, idempotency_key=record.idempotency_key)
         except ProviderUnavailable:
             await self._reject(ctx.business_id, payment_id)
             raise
@@ -335,6 +335,8 @@ class PaymentService:
                     raise OutcomeUnknown("Provider response does not match the reserved invoice.")
                 if payment.status not in (PaymentStatus.CREATING, PaymentStatus.PENDING):
                     return
+                if observed.status == PaymentStatus.PENDING and observed.confirmation_url is None:
+                    observed = replace(observed, confirmation_url=payment.confirmation_url)
                 if (
                     payment.status == observed.status and payment.confirmation_url == observed.confirmation_url
                     and payment.expires_at == observed.expires_at

@@ -15,6 +15,8 @@ from app.config import Settings
 from app.contracts import InvalidInput
 from app.db.repository import Repository
 from app.payments.mock import MockPaymentProvider
+from app.payments.base import ProviderUnavailable
+from app.payments.connections import build_payment_connections
 from app.payments.reminders import ReminderService
 from app.payments.service import PaymentService
 
@@ -38,9 +40,15 @@ async def _poll(settings: Settings, token: str, extractor: IntentExtractor) -> N
     repository = Repository(settings.database_path)
     await repository.initialize()
     provider = MockPaymentProvider()
-    dispatcher = build_dispatcher(repository, extractor, provider, mcp_connection_refs=settings.mcp_connection_refs)
+    connections = build_payment_connections(settings, provider)
+    dispatcher = build_dispatcher(
+        repository, extractor, provider,
+        mcp_connection_refs=settings.mcp_connection_refs, connections=connections,
+    )
     async with Bot(token) as bot:
-        worker = asyncio.create_task(_send_reminders(bot, ReminderService(repository, PaymentService(repository, provider))))
+        worker = asyncio.create_task(
+            _send_reminders(bot, ReminderService(repository, PaymentService(repository, connections)))
+        )
         try:
             await dispatcher.start_polling(
                 bot, allowed_updates=dispatcher.resolve_used_update_types(), handle_as_tasks=False, close_bot_session=False,
@@ -53,11 +61,18 @@ async def _poll(settings: Settings, token: str, extractor: IntentExtractor) -> N
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Yocassa Telegram agent")
-    parser.add_argument("--poll", action="store_true", help="start Telegram polling")
+    commands = parser.add_mutually_exclusive_group()
+    commands.add_argument("--poll", action="store_true", help="start Telegram polling")
+    commands.add_argument("--check-mcp", metavar="ALIAS", help="list MCP capabilities without making payments")
     args = parser.parse_args()
     try:
         settings = Settings()
         extractor = build_intent_extractor(settings)
+        if args.check_mcp:
+            connections = build_payment_connections(settings, MockPaymentProvider())
+            capabilities = asyncio.run(connections.get("mcp", args.check_mcp).capabilities())
+            print("Возможности ЮKassa MCP:", ", ".join(sorted(capabilities)) or "нет совместимых инструментов")
+            return 0
         if args.poll:
             if settings.telegram_bot_token is None:
                 raise InvalidInput("Polling requires YOCASSA_TELEGRAM_BOT_TOKEN.")
@@ -70,6 +85,9 @@ def main() -> int:
         return 2
     except TelegramAPIError:
         print("Telegram недоступен. Проверьте токен и подключение.", file=sys.stderr)
+        return 1
+    except ProviderUnavailable:
+        print("ЮKassa MCP недоступна. Проверьте настройку подключения, токен и сеть.", file=sys.stderr)
         return 1
 
     print("Yocassa: конфигурация загружена. Для запуска Telegram используйте --poll.")
