@@ -31,7 +31,7 @@ def test_settings_prefer_environment_over_dotenv(tmp_path, monkeypatch):
 def test_entry_point_runs_without_credentials(tmp_path):
     env = {name: value for name, value in os.environ.items() if not name.startswith("YOCASSA_")}
     result = subprocess.run(
-        [sys.executable, "-m", "app.main"],
+        [sys.executable, "-X", "utf8", "-m", "app.main"],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -47,7 +47,7 @@ def test_entry_point_runs_without_credentials(tmp_path):
 def test_bad_configuration_does_not_log_values(tmp_path):
     (tmp_path / ".env").write_bytes(b"YOCASSA_DATABASE_PATH=local-config-value\xff\n")
     result = subprocess.run(
-        [sys.executable, "-m", "app.main"],
+        [sys.executable, "-X", "utf8", "-m", "app.main"],
         cwd=tmp_path,
         capture_output=True,
         encoding="utf-8",

@@ -1,18 +1,140 @@
-# Контракты приложения — заполнить в T01
+# Контракты приложения
 
-Это шаблон, не готовые интерфейсы. Не считай неподтверждённые имена и сигнатуры реализованными. В T01 сверить с существующим кодом, выбрать конкретные решения и зафиксировать:
+В T01 согласованы типы и интерфейсы для T02–T10. Пути ниже указывают, где появится реализация. Все сигнатуры используют Python 3.11. Параметры после `*` передаются по имени, методы с I/O асинхронны. Обозначение `UUID` относится к внутренним ID, а `int` в полях Telegram — к идентификаторам платформы. Время хранится в UTC.
 
-| Контракт | Что определить |
-|---|---|
-| Tenant context | business_id, actor_id, chat_id, проверка полномочий, ошибки |
-| Money/Allocation | minor units, валюта, правила округления, payer/beneficiary, инварианты |
-| Orders | DTO, операции, версии, состояния, допустимые переходы, корректировки счетов |
-| Repository | async сигнатуры, tenant scope, transaction boundary, конфликты |
-| Catalog | import/search, идентификаторы, неоднозначность, snapshots |
-| AI | schema/DTO намерения, validation, clarification, запрет финансовых вызовов |
-| Payments | create/status/refund, provider IDs, capabilities, mock, неизвестный результат |
-| Idempotency | ключи Telegram/платежей/возвратов, журнал попыток, reconciliation, уникальность |
-| Telegram/onboarding | команды, routing, user permissions, настройки бизнеса |
-| Verification | команды запуска, тестов, CI; данные примеров |
+## Контекст и ошибки — `app/contracts.py`
 
-Для каждого интерфейса: путь, сигнатура, типы, исключения, гарантии, тест. Если меняешь контракт позже, проверь все callers, обнови этот файл и тесты в одном PR. Неразрешённые архитектурные вопросы вынеси координатору; не вводи скрытые обходы.
+- `TenantContext(business_id: UUID, actor_id: int, chat_id: int)`. Telegram-адаптер получает `actor_id` и `chat_id` из авторизованного update, а бизнес — из активной привязки чата. В личном чате бизнес выбирается из доступных пользователю привязок. Роль и членство сервис проверяет по данным репозитория.
+- `RequestKey(value: str)` идентифицирует изменяющую команду в пределах бизнеса и операции. Сервис сверяет автора и нормализованную полезную нагрузку при повторе.
+- `NotFound` для отсутствующего или чужого объекта, `Forbidden` для недостаточной роли в доступном бизнесе, `InvalidInput` для некорректных аргументов, `Conflict` для устаревшей версии или несовпадающей нагрузки под тем же ключом и `InvalidTransition` для запрещённого перехода. `ProviderUnavailable` означает, что операция не была отправлена или недоступна, `OutcomeUnknown` — результат отправленной операции нужно сверить. В ответ пользователю идут только безопасные сообщения.
+- Тесты T02/T07 проверяют обращение к чужому ID, подмену business_id и смену полномочий между запросами.
+
+## Деньги и заказы — `app/orders/pricing.py`, `app/orders/service.py`
+
+`Money(amount_minor: int, currency: str)` хранит неотрицательную сумму в минимальных единицах и трёхбуквенный код валюты. Суммы в разных валютах несовместимы. Каталог разбирает десятичные цены без float и отклоняет точность выше числа знаков валюты. Для рублей это два знака. `split_minor(total: int, weights: Mapping[UUID, int]) -> dict[UUID, int]` распределяет копейки по положительным целым весам методом наибольших остатков. При равных остатках приоритет у меньшего UUID. Проверяются сумма долей, порядок при равенстве, нулевой итог и недопустимые аргументы.
+
+DTO заказа:
+
+| Тип | Поля |
+| --- | --- |
+| `OrderDTO` | `id: UUID`, `business_id: UUID`, `chat_id: int`, `status: OrderStatus`, `version: int`, `total: Money`, `items: tuple[OrderItemDTO, ...]`, `participants: tuple[ParticipantDTO, ...]` |
+| `OrderItemDTO` | `id: UUID`, `catalog_item_id: UUID`, `beneficiary_id: int`, `name_snapshot: str`, `unit_price_snapshot: Money`, `quantity: int`, `notes: str` |
+| `ParticipantDTO` | `user_id: int`, `display_name: str`, `status: ParticipantStatus` |
+| `AllocationDTO` | `id: UUID`, `order_id: UUID`, `order_item_id: UUID`, `beneficiary_id: int`, `payer_id: int`, `amount: Money` |
+| `AddItem` | `catalog_item_id: UUID`, `beneficiary_id: int`, `quantity: int`, `notes: str` |
+| `ChangeItem` | `item_id: UUID`, `quantity: int\|None`, `catalog_item_id: UUID\|None`, `notes: str\|None`, `beneficiary_id: int\|None` |
+| `RemoveItem` | `item_id: UUID` |
+
+`None` в `ChangeItem` означает сохранить поле. Количество положительное, удаление отдельной командой. При смене товара или добавлении позиции сервис берёт цену и название из каталога, при изменении количества сохраняет снимок.
+
+```python
+async def create(ctx: TenantContext, *, key: RequestKey) -> OrderDTO: ...
+async def get(ctx: TenantContext, order_id: UUID) -> OrderDTO: ...
+async def edit(ctx: TenantContext, order_id: UUID, edit: AddItem | ChangeItem | RemoveItem,
+               *, expected_version: int, key: RequestKey) -> OrderDTO: ...
+async def request_confirmation(ctx: TenantContext, order_id: UUID,
+                               *, expected_version: int, key: RequestKey) -> OrderDTO: ...
+async def confirm(ctx: TenantContext, order_id: UUID,
+                  *, expected_version: int, key: RequestKey) -> OrderDTO: ...
+async def cancel_unpaid(ctx: TenantContext, order_id: UUID,
+                        *, expected_version: int, key: RequestKey) -> OrderDTO: ...
+```
+
+- `create` требует активной привязки группы. Один активный заказ на привязанный чат, повтор с новым ключом при активном заказе даёт `Conflict`. Участник меняет свою долю, менеджер — любые доли. Перенос к другому получателю требует полномочий менеджера. Для подтверждения и отмены общего заказа нужна роль менеджера.
+- `draft → collecting → awaiting_confirmation → confirmed → partially_paid → paid`. Из `confirmed` возможен переход сразу в `paid`. Правка в `awaiting_confirmation` возвращает заказ в `collecting` и делает старое подтверждение недействительным. Пустой заказ нельзя передать на подтверждение.
+- До выставления счёта неоплаченный заказ можно перевести в терминальный `cancelled`. При выставленном счёте T09 использует отдельное событие корректировки, отменяет или сверяет старый счёт и, при необходимости, инициирует явно подтверждённый возврат. Непогашенные обязательства выделяются в новую ревизию со ссылкой на предыдущую. Старая сумма, снимки, получатель и плательщик сохраняются. Переход в `cancelled` разрешён после устранения неопределённости по открытым счетам и фиксации обязательств по возврату.
+- Статусы участника: `pending → invoiced → partially_paid → paid` с возможностью сразу перейти в `paid`. Отмена без платежа даёт `cancelled`. При возврате статус `refund_pending`, затем `refunded` для полного возврата доли либо `partially_refunded` для частичного. Статус вычисляется по allocations и их подтверждённым платежам/возвратам.
+- Сумма allocations подтверждённой версии равна сумме её позиций. Счёт закрепляет выбранные allocations за одним плательщиком, который может отличаться от получателей. Сумма счёта равна сумме закреплённых allocations. Одну allocation нельзя включить в два действующих счета или оплатить дважды. Истёкший/отменённый счёт освобождает закрепление только после окончательного статуса провайдера.
+- Тесты T04–T05: чужая доля, гонка подтверждений, повтор команды, фиксация цены, оплата за коллегу и отказ в повторном закреплении копеек.
+
+## Хранение — `app/db/repository.py`
+
+```python
+async def initialize() -> None: ...
+def transaction(business_id: UUID) -> AbstractAsyncContextManager[UnitOfWork]: ...
+
+# Методы UnitOfWork, бизнес закреплён за транзакцией
+async def get_order(order_id: UUID) -> OrderDTO: ...
+async def insert_order(order: OrderDTO) -> None: ...
+async def update_order(order: OrderDTO, *, expected_version: int) -> None: ...
+async def get_catalog_item(item_id: UUID) -> CatalogItemDTO: ...
+async def get_active_order(chat_id: int) -> OrderDTO | None: ...
+async def get_role(actor_id: int) -> Role | None: ...
+async def append_event(event: OrderEvent) -> None: ...
+```
+
+`OrderEvent(order_id: UUID, business_id: UUID, actor_id: int, chat_id: int, source: Literal["telegram", "system"], event_type: str, payload: dict[str, JsonValue], occurred_at: datetime)`. Для системных событий используется actor_id бота. `JsonValue` — JSON-совместимое значение. `Role`: `owner`, `manager`, `participant`.
+
+Включать SQLite FK на каждом соединении. Все чтения и записи дочерних сущностей привязаны к `business_id` через составной ключ или проверенное соединение с родителем. Изменение агрегата, проверка версии, журнал события и запись идемпотентности выполняются в одной write-транзакции. `update_order` требует новой версии `expected_version + 1` и даёт `Conflict` при несовпадении версии. Контекст закрывает транзакцию после commit или rollback, в том числе при отмене coroutine. Вызовы LLM, Telegram и MCP выполняются вне write-транзакций. Тесты T02: повторная инициализация, rollback, FK и чтение/запись с чужим ID.
+
+## Каталог и извлечение намерения — `app/catalog/service.py`, `app/ai/schemas.py`
+
+```python
+async def preview_import(ctx: TenantContext, data: bytes, *,
+                         format: Literal["csv", "markdown"]) -> ImportPreview: ...
+async def confirm_import(ctx: TenantContext, preview_id: UUID, *,
+                         key: RequestKey) -> ImportResult: ...
+async def search(ctx: TenantContext, query: str, *, limit: int = 5) -> tuple[CatalogItemDTO, ...]: ...
+async def extract(text: str, *, locale: str) -> IntentResult: ...
+```
+
+- `CatalogItemDTO(id: UUID, business_id: UUID, sku: str, name: str, description: str, price: Money, active: bool)`, SKU уникален внутри бизнеса. `ImportPreview(id: UUID, rows: tuple[ImportRow, ...], errors: tuple[RowError, ...])`. `ImportRow(sku: str, name: str, description: str, price: Money, active: bool)`. `RowError(line: int, field: str, message: str)`. `ImportResult(inserted: int, updated: int)`. Импорт выполняется владельцем/менеджером из проверенного предварительного просмотра, привязанного к бизнесу и автору. Ошибки строк делают импорт недоступным до исправления. Обновление по SKU атомарно, совпадающие имена допустимы.
+- Поиск возвращает активных кандидатов текущего бизнеса. Порядок стабилен: точный SKU, совпадение нормализованного названия, затем остальные совпадения с сортировкой по SKU. Не найдено — пустой кортеж. Несколько подходящих товаров требуют выбора пользователя.
+- `IntentResult` — строго валидируемое объединение `AddIntent(query: str, quantity: int, notes: str)`, `ChangeIntent(item_query: str, quantity: int)`, `RemoveIntent(item_query: str)`, `Clarify(question: str)` и `NoIntent`. Дискриминатор `kind`: `add\|change\|remove\|clarify\|none`, дополнительные поля запрещены. Неизвестный SKU, невалидные аргументы и конфликт намерений ведут к уточнению или `NoIntent` без мутации. Цены, получатель, права, состояния и финансовые действия определяются приложением после проверки. При недоступном LLM возвращается ошибка доступности, а не синтетическая операция.
+- Тесты T03/T06: два каталога, дубли SKU, неверная цена, неоднозначность, неизвестные поля схемы, попытка навязать цену и платёж через сообщение.
+
+## Платёжный сервис и адаптер — `app/payments/service.py`, `app/payments/base.py`
+
+```python
+# Сервис
+async def issue_invoice(ctx: TenantContext, order_id: UUID, allocation_ids: tuple[UUID, ...],
+                        *, expected_version: int, key: RequestKey) -> PaymentDTO: ...
+async def refresh_payment(ctx: TenantContext, payment_id: UUID) -> PaymentDTO: ...
+async def request_refund(ctx: TenantContext, payment_id: UUID, splits: tuple[RefundSplit, ...],
+                         *, reason: str, key: RequestKey) -> RefundDTO: ...
+async def approve_refund(ctx: TenantContext, refund_id: UUID, *, key: RequestKey) -> RefundDTO: ...
+
+# Адаптер уже выбран для конкретного бизнеса
+async def capabilities() -> frozenset[PaymentCapability]: ...
+async def create_payment(request: CreatePaymentRequest,
+                         *, idempotency_key: str) -> ProviderPayment: ...
+async def get_payment(provider_payment_id: str) -> ProviderPayment: ...
+async def refund(request: CreateRefundRequest, *, idempotency_key: str) -> ProviderRefund: ...
+async def get_refund(provider_refund_id: str) -> ProviderRefund: ...
+async def reconcile(operation: FinancialOperation,
+                    *, idempotency_key: str) -> ReconciliationResult: ...
+```
+
+| Тип | Поля |
+| --- | --- |
+| `CreatePaymentRequest` | `merchant_reference: UUID`, `amount: Money`, `description: str`, `lines: tuple[ReceiptLine, ...]`, `expires_at: datetime\|None` |
+| `ReceiptLine` | `name: str`, `unit_price: Money`, `quantity: int` |
+| `ProviderPayment` | `provider_payment_id: str`, `amount: Money`, `status: PaymentStatus`, `confirmation_url: str\|None`, `expires_at: datetime\|None` |
+| `CreateRefundRequest` | `merchant_reference: UUID`, `provider_payment_id: str`, `amount: Money`, `reason: str` |
+| `ProviderRefund` | `provider_refund_id: str`, `provider_payment_id: str`, `amount: Money`, `status: RefundStatus` |
+| `PaymentDTO` | `id: UUID`, `order_id: UUID`, `payer_id: int`, `allocation_ids: tuple[UUID, ...]`, `mode: Literal["mock", "mcp"]`, `status: PaymentStatus`, `amount: Money`, `provider_payment_id: str\|None`, `confirmation_url: str\|None`, `expires_at: datetime\|None` |
+| `RefundDTO` | `id: UUID`, `payment_id: UUID`, `amount: Money`, `status: RefundStatus`, `approved_by: int\|None`, `provider_refund_id: str\|None` |
+| `RefundSplit` | `allocation_id: UUID`, `amount: Money` |
+| `ReconciliationResult` | `Found(result: ProviderPayment\|ProviderRefund)\|DefinitelyAbsent\|Unresolved` |
+
+- Счёт создаётся после подтверждения. Плательщик запрашивает свою ссылку, в том числе на согласованные доли других участников. Его ID берётся из контекста. Менеджер видит сводные статусы в своём чате, ссылки показываются только плательщику. В возврате плательщик следует из исходного платежа. T09 сохраняет подтверждаемую заявку с allocations, причиной и суммой. Подтверждение менеджера атомарно резервирует остаток: сумма успешных и незавершённых возвратов плюс новый возврат не может превысить оплаченную сумму выбранных allocations.
+- Платёж: `creating → pending → succeeded\|canceled\|expired`, возможен сразу конечный ответ провайдера. `succeeded → partially_refunded → refunded` или сразу `refunded`. Возврат: `awaiting_approval → submitting → pending → succeeded\|failed`, возможен терминальный результат сразу после отправки. Отказ до вызова или окончательная ошибка провайдера освобождают резерв. Неопределённый ответ переводит попытку в `unknown` и сохраняет резерв до сверки.
+- `PaymentCapability` и `FinancialOperation` — перечисления операций. Первая отражает поддерживаемые `create_payment`, `get_payment`, `refund`, `get_refund`, `reconcile_payment`, `reconcile_refund`, вторая — изменяющие `create_payment` и `refund`. Реальный MCP-адаптер сверяет их с `list_tools` и `inputSchema`. Если сверка недоступна, возвращается `Unresolved`. Если обязательные для запроса поля невозможно выразить в схеме, возвращается `ProviderUnavailable`.
+- Mock использует предсказуемые локальные идентификаторы и отдельный набор статусов/ссылок с явным признаком тестового режима. Успех, ожидание и отказ задаются в тесте. Проверки T05/T09/T10 включают повторы, неизвестный результат, частичный возврат, гонки за остаток, отсутствующий MCP tool и несовпадающую сумму ответа.
+
+## Идемпотентность и сверка
+
+1. Сервис записывает результат команды или ссылку на платёжное намерение вместе с мутацией в SQLite. Уникальность — `(business_id, operation, request_key)`. Повтор той же нагрузки от того же автора возвращает записанный результат или текущее состояние намерения. Повтор с изменённой нагрузкой даёт `Conflict` после проверки доступа. Telegram формирует ключ из идентификатора бота и `update_id`, а обработчик использует отдельный суффикс для каждого изменяющего действия внутри update.
+2. Для создания счёта/возврата первая транзакция фиксирует локальный ID операции, неизменяемую нагрузку, резервы и уникальный ключ провайдера. Операция перед отправкой атомарно переводится из `prepared` в `in_flight`. Второй обработчик не отправляет её повторно. Нормализованный ответ, provider ID и состояния сохраняются в следующей транзакции. Уникальность provider ID проверяется в пределах платёжного подключения и типа операции.
+3. При таймауте, несогласованном ответе или аварии после `in_flight` попытка восстанавливается как неопределённая. Сначала сверка по provider ID, merchant reference или ключу. Резерв освобождается только после подтверждения отсутствия операции либо её окончательного отказа. Повторная отправка возможна только после подтверждения отсутствия и с тем же payload/ключом. Если адаптер не умеет получить достоверный результат, операция остаётся на ручной сверке. При восстановлении после сбоя проверяется также `prepared`, где отправка ещё не началась.
+4. Повторный или запоздалый статус обновляется условно по допустимым переходам. Финансовая сумма, валюта и принадлежность результата проверяются перед применением. Тестируются авария после вызова до commit, параллельный claim и устаревший статус.
+
+## Telegram и настройка бизнеса — `app/bot/`, `app/onboarding/service.py`
+
+- `resolve_context(actor_id: int, chat_id: int, *, selected_business_id: UUID | None) -> TenantContext` проверяет привязку и доступ по Telegram-идентичности. Для callback дополнительно проверяются действие, автор или роль, принадлежность объекта и версия заказа. В ответах группы показываются только разрешённые сводки.
+- `/start` и `/help` объясняют доступные действия, `/order` показывает текущий заказ, `/my` — свою долю, `/pay` — ссылку плательщика, `/status` — разрешённую сводку. `/cancel` запрашивает отмену своей доли или общего заказа у менеджера, а финансовый результат требует отдельного подтверждения. Сообщения группы идут через извлечение намерений и каталог.
+- `setup(actor_id: int, chat_id: int, request: SetupRequest, *, key: RequestKey) -> BusinessDTO`. `SetupRequest(name: str, currency: str, payment_mode: Literal["mock", "mcp"], payment_connection_ref: str\|None)`. `BusinessDTO(id: UUID, name: str, currency: str, payment_mode: Literal["mock", "mcp"])`. Создание требует подтверждённых прав администратора Telegram-группы. Изменение существующего бизнеса и привязки требует доступа владельца. Одна активная привязка на группу. Секреты остаются в хранилище, в настройках только ссылки. Импорт прайса и тестовый заказ — отдельные подтверждаемые шаги. Тесты T07–T08 включают приватный чат, устаревший callback, повтор update и два независимых бизнеса.
+
+## Проверка T01
+
+Из корня репозитория: `python -m pip install ".[test]"`, `python -m pip check`, `python -m app.main`, `python -m pytest`. CI выполняет эти команды на Python 3.11 и 3.12. Smoke-тесты проверяют импорт зависимостей, приоритет переменных среды, запуск установленного пакета без ключей и безопасный вывод при ошибке конфигурации. Два примерных прайса и сквозной mock-сценарий появятся в последующих задачах.
