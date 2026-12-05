@@ -265,5 +265,5 @@ async def test_migration_from_v1_preserves_catalog(tmp_path):
         item = await transaction.get_catalog_item(item_id)
     assert (item.name, item.price, item.unit) == ("Tea", Money(1500, "RUB"), "")
     async with aiosqlite.connect(path) as connection:
-        assert await connection.execute_fetchall("PRAGMA user_version") == [(5,)]
+        assert await connection.execute_fetchall("PRAGMA user_version") == [(6,)]
         assert await connection.execute_fetchall("PRAGMA foreign_key_check") == []

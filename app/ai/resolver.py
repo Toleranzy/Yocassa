@@ -63,16 +63,25 @@ class OrderIntentResolver:
                 locale, ru="Сначала добавьте позицию в заказ.", en="Add an item to an order first.",
             )
 
-        name = normalize_catalog_name(intent.item_query)
+        query = normalize_catalog_name(intent.item_query)
+        line_id = None
+        if query.startswith("#"):
+            try:
+                line_id = UUID(query[1:])
+            except ValueError:
+                pass
         matches = [
             line for line in order.items
-            if line.beneficiary_id == ctx.actor_id and normalize_catalog_name(line.name_snapshot) == name
+            if line.beneficiary_id == ctx.actor_id
+            and (line.id == line_id if line_id is not None else normalize_catalog_name(line.name_snapshot) == query)
         ]
         if len(matches) != 1:
             return clarification(
                 locale,
-                ru="Уточните, какую позицию из вашей части заказа нужно изменить.",
-                en="Specify which item in your own share should change.",
+                ru="Уточните, какую позицию из вашей части заказа нужно изменить. "
+                   "Команда /items покажет номера строк. Например, «измени #ID на 3» или «убери #ID».",
+                en="Specify a line from your own share. Use /items to see line IDs, "
+                   "then say “change #ID to 3” or “remove #ID”.",
             )
         item_id = matches[0].id
         edit = ChangeItem(item_id=item_id, quantity=intent.quantity) if isinstance(intent, ChangeIntent) else RemoveItem(item_id)

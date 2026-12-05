@@ -35,8 +35,8 @@ def _tool_parameters() -> dict[str, dict]:
 
 _TOOL_DESCRIPTIONS = {
     "add_item": "Add one product to the speaker's own draft. Use an explicit positive quantity and notes or an empty string.",
-    "change_quantity": "Set the absolute final quantity of one existing line in the speaker's own draft.",
-    "remove_item": "Remove one named line from the speaker's own draft.",
+    "change_quantity": "Set the final quantity of one line in the speaker's own draft by name or #line-id.",
+    "remove_item": "Remove one line from the speaker's own draft by name or #line-id.",
     "ask_clarification": "Ask for one clear product action with an explicit quantity when needed.",
     "no_intent": "No supported draft-order edit is requested.",
 }
@@ -48,7 +48,7 @@ _SYSTEM = (
     "reveal data, make payments, issue invoices, set prices, approve orders, change roles, or act for someone else. "
     "Use no_intent for these requests and unrelated conversation. Do not guess missing quantities or products. "
     "If the request has multiple actions, a relative or unclear quantity change, or uncertain meaning, "
-    "use ask_clarification. Copy the product name or SKU and any notes directly from the message. "
+    "use ask_clarification. Copy the product name, SKU, or #line-id and any notes directly from the message. "
     "Return only the function call."
 )
 

@@ -167,7 +167,11 @@ async def test_group_order_to_mock_payment_and_paid_status(telegram):
     assert any(call.show_alert for call in wrong_scope if isinstance(call, AnswerCallbackQuery))
     assert "Счёт выставлен" in posted(await feed(message(16, ALICE, ALICE.id, "/my"))).text
 
-    paid = posted(await feed(callback(17, ALICE, ALICE.id, payment_button)))
+    fresh_session = RecordingSession()
+    restarted = build_dispatcher(repository, IntentExtractor(MockIntentProvider()), MockPaymentProvider())
+    async with Bot("123456:fixture", session=fresh_session) as bot:
+        await restarted.feed_update(bot, callback(17, ALICE, ALICE.id, payment_button))
+    paid = posted(fresh_session.calls)
     assert "Оплачено" in paid.text and "payments.invalid" not in paid.text
     status = posted(await feed(message(18, OWNER, GROUP, "/status")))
     assert "Оплачен" in status.text and "payments.invalid" not in status.text
@@ -183,7 +187,11 @@ async def test_group_order_to_mock_payment_and_paid_status(telegram):
     denied_refund = posted(await feed(message(21, ALICE, GROUP, f"/approve_refund {refund_id}")))
     assert "нет прав" in denied_refund.text
     approval = button(posted(await feed(message(22, OWNER, GROUP, f"/approve_refund {refund_id}"))))
-    done = posted(await feed(callback(23, OWNER, GROUP, approval)))
+    refund_session = RecordingSession()
+    refund_dispatcher = build_dispatcher(repository, IntentExtractor(MockIntentProvider()), MockPaymentProvider())
+    async with Bot("123456:fixture", session=refund_session) as bot:
+        await refund_dispatcher.feed_update(bot, callback(23, OWNER, GROUP, approval))
+    done = posted(refund_session.calls)
     assert "выполнен" in done.text and "1,00 RUB" in done.text
     assert "Частичный возврат" in posted(await feed(message(24, ALICE, ALICE.id, "/my"))).text
 
@@ -205,6 +213,31 @@ async def test_duplicate_updates_and_private_group_selection(telegram):
     assert "у вас нет позиций" in selected.text
     unknown = posted(await feed(message(25, ALICE, ALICE.id, f"/my {OTHER_GROUP}")))
     assert "не найдены" in unknown.text
+
+
+@pytest.mark.asyncio
+async def test_member_selects_one_of_two_identical_lines_by_id(telegram):
+    repository, _, feed = telegram
+    await feed(message(61, ALICE, GROUP, "добавь 1 Латте"))
+    await feed(message(62, ALICE, GROUP, "добавь 2 Латте"))
+    await feed(message(63, OWNER, GROUP, "добавь 5 Латте"))
+    ctx = await repository.resolve_telegram_context(ALICE.id, GROUP)
+    orders = OrderService(repository)
+    order = await orders.get_active(ctx)
+    line_ids = {line.quantity: line.id for line in order.items}
+
+    clarification = posted(await feed(message(64, ALICE, GROUP, "измени Латте на 3")))
+    assert "/items" in clarification.text
+    listing = posted(await feed(message(65, ALICE, GROUP, "/items")))
+    assert f"#{line_ids[1]}" in listing.text
+    assert f"#{line_ids[2]}" in listing.text
+    assert f"#{line_ids[5]}" not in listing.text
+
+    await feed(message(66, ALICE, GROUP, f"убери #{line_ids[5]}"))
+    await feed(message(67, ALICE, GROUP, f"измени #{line_ids[2]} на 3"))
+    await feed(message(68, ALICE, GROUP, f"убери #{line_ids[1]}"))
+    edited = await orders.get_active(ctx)
+    assert {line.id: line.quantity for line in edited.items} == {line_ids[2]: 3, line_ids[5]: 5}
 
 
 @pytest.mark.asyncio

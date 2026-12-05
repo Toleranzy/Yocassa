@@ -10,6 +10,7 @@ from app.payments.base import (
     FinancialOperation,
     Found,
     PaymentCapability,
+    PaymentDTO,
     PaymentStatus,
     ProviderPayment,
     ProviderRefund,
@@ -83,6 +84,25 @@ class MockPaymentProvider:
             return self._payments[provider_payment_id]
         except KeyError as error:
             raise ProviderUnavailable("Mock payment is not available in this provider instance.") from error
+
+    def restore_payment(self, payment: PaymentDTO) -> None:
+        """Recover an observed mock result from the application's durable record."""
+        provider_id = payment.provider_payment_id
+        if (
+            payment.mode != "mock" or provider_id != self._provider_id(f"invoice:{payment.id}")
+            or payment.status == PaymentStatus.CREATING
+        ):
+            return
+        status = payment.status
+        if status in {PaymentStatus.PARTIALLY_REFUNDED, PaymentStatus.REFUNDED}:
+            status = PaymentStatus.SUCCEEDED
+        restored = ProviderPayment(
+            provider_id, payment.id, payment.amount, status, payment.confirmation_url, payment.expires_at,
+        )
+        if status == PaymentStatus.PENDING:
+            self._payments.setdefault(provider_id, restored)
+        else:
+            self._payments[provider_id] = restored
 
     async def reconcile(
         self, operation: FinancialOperation, *, idempotency_key: str

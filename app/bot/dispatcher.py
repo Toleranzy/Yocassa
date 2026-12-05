@@ -29,9 +29,11 @@ from app.payments.service import PaymentService
 
 
 _GROUPS = {ChatType.GROUP, ChatType.SUPERGROUP}
+_ITEMS_PER_PAGE = 10
 _HELP = (
     "В группе напишите «добавь 2 Латте», «измени Латте на 3» или «убери Латте».\n"
     "/order — заказ и подтверждение, /status — состояние заказа, /cancel — отмена.\n"
+    "/items — номера ваших строк для изменения или удаления.\n"
     "/confirm — подтверждение с оплатой за другого участника для менеджера.\n"
     "/setup — настройка бизнеса администратором, /join — участие в заказах группы.\n"
     "/remind — напоминания, /refund — запрос возврата в личном чате.\n"
@@ -60,15 +62,13 @@ _ERRORS = {
 
 class TelegramBot:
     def __init__(
-        self, repository: Repository, extractor: IntentExtractor, provider: MockPaymentProvider,
-        connections: PaymentConnections,
+        self, repository: Repository, extractor: IntentExtractor, connections: PaymentConnections,
     ) -> None:
         self.repository = repository
         self.extractor = extractor
         self.orders = OrderService(repository)
         self.resolver = OrderIntentResolver(CatalogService(repository), self.orders)
         self.payments = PaymentService(repository, connections)
-        self.provider = provider
 
     async def context(self, message: Message, actor_id: int, selected: int | None = None) -> TenantContext:
         if message.chat.type in _GROUPS:
@@ -140,6 +140,32 @@ class TelegramBot:
         ctx = await self.context(message, self.actor(message), self.selected_group(command))
         order = await self.orders.get_current_or_latest(ctx)
         await message.answer(my_share(order, ctx.actor_id) if order else "Заказов пока нет.")
+
+    async def items(self, message: Message, command: CommandObject) -> None:
+        if message.chat.type not in _GROUPS:
+            await message.answer("Откройте /items в группе заказа.")
+            return
+        try:
+            page = int(command.args or "1")
+        except ValueError:
+            raise InvalidInput("Invalid page number.") from None
+        ctx = await self.context(message, self.actor(message))
+        order = await self.orders.get_active(ctx)
+        lines = [line for line in order.items if line.beneficiary_id == ctx.actor_id] if order else []
+        if not lines:
+            await message.answer("В активном заказе у вас нет позиций.")
+            return
+        pages = (len(lines) + _ITEMS_PER_PAGE - 1) // _ITEMS_PER_PAGE
+        if not 1 <= page <= pages:
+            await message.answer(f"Укажите страницу от 1 до {pages}.")
+            return
+        start = (page - 1) * _ITEMS_PER_PAGE
+        rows = "\n".join(
+            f"#{line.id} · {line.name_snapshot[:120]} × {line.quantity}"
+            for line in lines[start:start + _ITEMS_PER_PAGE]
+        )
+        suffix = f"\nСледующая страница: /items {page + 1}" if page < pages else ""
+        await message.answer(f"Ваши позиции · {page}/{pages}\n{rows}{suffix}")
 
     async def confirm_with_payers(self, message: Message, command: CommandObject, request_prefix: str) -> None:
         if message.chat.type not in _GROUPS:
@@ -274,15 +300,7 @@ class TelegramBot:
         if not -(2**63) <= group_id < 0:
             raise InvalidInput("Invalid group ID.")
         ctx = await self.context(message, callback.from_user.id, group_id)
-        payment = await self.payments.get_payment(ctx, payment_id)
-        if payment.mode != "mock" or payment.payer_id != ctx.actor_id:
-            raise Forbidden("Only the assigned payer can simulate their payment.")
-        if payment.status == PaymentStatus.PENDING and payment.provider_payment_id:
-            try:
-                self.provider.set_status(payment.provider_payment_id, PaymentStatus.SUCCEEDED)
-            except KeyError as error:
-                raise OutcomeUnknown("The mock provider ledger was restarted.") from error
-        updated = await self.payments.refresh_payment(ctx, payment_id)
+        updated = await self.payments.simulate_mock_payment(ctx, payment_id)
         await callback.answer()
         await self.send_payment(message, ctx, updated)
 
@@ -292,7 +310,7 @@ def build_dispatcher(
     *, mcp_connection_refs: Mapping[int, str] | None = None, connections: PaymentConnections | None = None,
 ) -> Dispatcher:
     connections = connections or PaymentConnections(provider)
-    handlers = TelegramBot(repository, extractor, provider, connections)
+    handlers = TelegramBot(repository, extractor, connections)
     setup = SetupHandlers(OnboardingService(repository, mcp_connection_refs=mcp_connection_refs))
     corrections = CorrectionHandlers(
         repository, handlers.orders, handlers.payments, RefundService(repository, connections),
@@ -306,6 +324,7 @@ def build_dispatcher(
     router.message.register(handlers.summary, Command("order", "status"))
     router.message.register(handlers.confirm_with_payers, Command("confirm"))
     router.message.register(handlers.my, Command("my"))
+    router.message.register(handlers.items, Command("items"))
     router.message.register(handlers.pay, Command("pay"))
     router.message.register(handlers.cancel, Command("cancel"))
     router.message.register(corrections.request, Command("refund"))
