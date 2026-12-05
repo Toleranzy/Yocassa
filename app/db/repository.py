@@ -1,0 +1,338 @@
+import json
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import timezone
+from importlib.resources import files
+from pathlib import Path
+from uuid import UUID
+
+import aiosqlite
+
+from app.contracts import Conflict, InvalidInput, NotFound
+from app.db.models import (
+    CatalogItemDTO,
+    Money,
+    OrderDTO,
+    OrderEvent,
+    OrderItemDTO,
+    OrderStatus,
+    ParticipantDTO,
+    ParticipantStatus,
+    Role,
+)
+
+
+class Repository:
+    def __init__(self, path: str | Path) -> None:
+        if str(path) == ":memory:":
+            raise ValueError("Repository requires a file shared by its SQLite connections.")
+        self._path = Path(path)
+
+    async def initialize(self) -> None:
+        """Create schema v1 atomically. Keep an existing supported database intact."""
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        async with self._write_transaction() as connection:
+            async with connection.execute("PRAGMA user_version") as cursor:
+                row = await cursor.fetchone()
+            version = row[0]
+            if version == 1:
+                return
+            if version != 0:
+                raise RuntimeError(f"Unsupported SQLite schema version: {version}.")
+
+            # executescript would commit the open transaction before running DDL.
+            schema = files("app.db").joinpath("schema.sql").read_text(encoding="utf-8")
+            statement = ""
+            for line in schema.splitlines(keepends=True):
+                statement += line
+                if sqlite3.complete_statement(statement):
+                    await connection.execute(statement)
+                    statement = ""
+            if statement.strip():
+                raise RuntimeError("Incomplete SQLite schema statement.")
+            await connection.execute("PRAGMA user_version = 1")
+
+    @asynccontextmanager
+    async def transaction(self, business_id: UUID) -> AsyncIterator["UnitOfWork"]:
+        """Open an existing business's write transaction."""
+        async with self._write_transaction() as connection:
+            business = await connection.execute_fetchall(
+                "SELECT 1 FROM businesses WHERE id = ?", (str(business_id),)
+            )
+            if not business:
+                raise NotFound("Business not found.")
+            yield UnitOfWork(connection, business_id)
+
+    @asynccontextmanager
+    async def _write_transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        async with aiosqlite.connect(self._path, timeout=5) as connection:
+            connection.row_factory = sqlite3.Row
+            await connection.execute("PRAGMA foreign_keys = ON")
+            await connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield connection
+            except BaseException:
+                await connection.rollback()
+                raise
+            else:
+                await connection.commit()
+
+
+class UnitOfWork:
+    def __init__(self, connection: aiosqlite.Connection, business_id: UUID) -> None:
+        self._connection = connection
+        self._business_id = business_id
+
+    async def get_catalog_item(self, item_id: UUID) -> CatalogItemDTO:
+        rows = await self._connection.execute_fetchall(
+            """
+            SELECT sku, name, description, unit_price_minor, currency, active
+            FROM catalog_items WHERE business_id = ? AND id = ?
+            """,
+            (str(self._business_id), str(item_id)),
+        )
+        if not rows:
+            raise NotFound("Catalog item not found.")
+        row = rows[0]
+        return CatalogItemDTO(
+            id=item_id,
+            business_id=self._business_id,
+            sku=row["sku"],
+            name=row["name"],
+            description=row["description"],
+            price=Money(row["unit_price_minor"], row["currency"]),
+            active=bool(row["active"]),
+        )
+
+    async def get_role(self, actor_id: int) -> Role | None:
+        rows = await self._connection.execute_fetchall(
+            """
+            SELECT role FROM business_members
+            WHERE business_id = ? AND telegram_user_id = ? AND enabled = 1
+            """,
+            (str(self._business_id), actor_id),
+        )
+        return Role(rows[0]["role"]) if rows else None
+
+    async def get_active_order(self, chat_id: int) -> OrderDTO | None:
+        rows = await self._connection.execute_fetchall(
+            """
+            SELECT orders.id FROM orders
+            JOIN business_chats
+              ON business_chats.business_id = orders.business_id
+             AND business_chats.telegram_chat_id = orders.chat_id
+            WHERE orders.business_id = ? AND orders.chat_id = ?
+              AND business_chats.enabled = 1 AND orders.status NOT IN ('paid', 'cancelled')
+            """,
+            (str(self._business_id), chat_id),
+        )
+        return await self.get_order(UUID(rows[0]["id"])) if rows else None
+
+    async def get_order(self, order_id: UUID) -> OrderDTO:
+        scope = (str(self._business_id), str(order_id))
+        rows = await self._connection.execute_fetchall(
+            """
+            SELECT chat_id, status, version, total_minor, currency
+            FROM orders WHERE business_id = ? AND id = ?
+            """,
+            scope,
+        )
+        if not rows:
+            raise NotFound("Order not found.")
+        row = rows[0]
+        items = await self._connection.execute_fetchall(
+            """
+            SELECT id, catalog_item_id, beneficiary_id, name_snapshot,
+                   unit_price_minor, currency, quantity, notes
+            FROM order_items WHERE business_id = ? AND order_id = ? ORDER BY id
+            """,
+            scope,
+        )
+        participants = await self._connection.execute_fetchall(
+            """
+            SELECT telegram_user_id, display_name, status
+            FROM participants WHERE business_id = ? AND order_id = ? ORDER BY telegram_user_id
+            """,
+            scope,
+        )
+        return OrderDTO(
+            id=order_id,
+            business_id=self._business_id,
+            chat_id=row["chat_id"],
+            status=OrderStatus(row["status"]),
+            version=row["version"],
+            total=Money(row["total_minor"], row["currency"]),
+            items=tuple(
+                OrderItemDTO(
+                    id=UUID(item["id"]),
+                    catalog_item_id=UUID(item["catalog_item_id"]),
+                    beneficiary_id=item["beneficiary_id"],
+                    name_snapshot=item["name_snapshot"],
+                    unit_price_snapshot=Money(item["unit_price_minor"], item["currency"]),
+                    quantity=item["quantity"],
+                    notes=item["notes"],
+                )
+                for item in items
+            ),
+            participants=tuple(
+                ParticipantDTO(
+                    user_id=participant["telegram_user_id"],
+                    display_name=participant["display_name"],
+                    status=ParticipantStatus(participant["status"]),
+                )
+                for participant in participants
+            ),
+        )
+
+    async def insert_order(self, order: OrderDTO, *, created_by: int) -> None:
+        self._check_order_scope(order)
+        if order.version != 1:
+            raise InvalidInput("A new order must start at version 1.")
+        async with self._order_write():
+            async with self._connection.execute(
+                """
+                INSERT INTO orders (business_id, id, chat_id, status, total_minor, currency, created_by, version)
+                SELECT chats.business_id, ?, chats.telegram_chat_id, ?, ?, ?, members.telegram_user_id, ?
+                FROM business_chats AS chats
+                JOIN business_members AS members ON members.business_id = chats.business_id
+                WHERE chats.business_id = ? AND chats.telegram_chat_id = ? AND chats.enabled = 1
+                  AND members.telegram_user_id = ? AND members.enabled = 1
+                """,
+                (
+                    str(order.id), order.status, order.total.amount_minor, order.total.currency,
+                    order.version, str(self._business_id), order.chat_id, created_by,
+                ),
+            ) as cursor:
+                if cursor.rowcount != 1:
+                    raise NotFound("Active chat or order creator not found.")
+            await self._save_order_children(order)
+
+    async def update_order(self, order: OrderDTO, *, expected_version: int) -> None:
+        self._check_order_scope(order)
+        if expected_version < 1 or order.version != expected_version + 1:
+            raise Conflict("Order version must advance by one.")
+        async with self._order_write():
+            async with self._connection.execute(
+                """
+                UPDATE orders SET status = ?, total_minor = ?, version = ?,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE business_id = ? AND id = ? AND version = ? AND chat_id = ? AND currency = ?
+                """,
+                (
+                    order.status, order.total.amount_minor, order.version, str(self._business_id),
+                    str(order.id), expected_version, order.chat_id, order.total.currency,
+                ),
+            ) as cursor:
+                updated = cursor.rowcount == 1
+            if not updated:
+                existing = await self.get_order(order.id)
+                if existing.chat_id != order.chat_id or existing.total.currency != order.total.currency:
+                    raise InvalidInput("Order chat and currency are immutable.")
+                raise Conflict("Order version has changed.")
+            await self._save_order_children(order)
+
+    async def append_event(self, event: OrderEvent) -> None:
+        if event.business_id != self._business_id:
+            raise NotFound("Order not found.")
+        if event.source not in ("telegram", "system"):
+            raise InvalidInput("Unknown order event source.")
+        if event.occurred_at.utcoffset() is None:
+            raise InvalidInput("Event timestamp must include a timezone.")
+        try:
+            payload = json.dumps(event.payload, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as error:
+            raise InvalidInput("Event payload must be valid JSON.") from error
+        async with self._connection.execute(
+            """
+            INSERT INTO order_events
+                (business_id, order_id, actor_id, chat_id, source, event_type, payload_json, occurred_at)
+            SELECT business_id, id, ?, chat_id, ?, ?, ?, ?
+            FROM orders WHERE business_id = ? AND id = ? AND chat_id = ?
+            """,
+            (
+                event.actor_id, event.source, event.event_type, payload,
+                event.occurred_at.astimezone(timezone.utc).isoformat(),
+                str(self._business_id), str(event.order_id), event.chat_id,
+            ),
+        ) as cursor:
+            if cursor.rowcount != 1:
+                raise NotFound("Order not found in this chat.")
+
+    def _check_order_scope(self, order: OrderDTO) -> None:
+        if order.business_id != self._business_id:
+            raise NotFound("Order not found.")
+        if len({item.id for item in order.items}) != len(order.items):
+            raise InvalidInput("Duplicate order item ID.")
+        if len({participant.user_id for participant in order.participants}) != len(order.participants):
+            raise InvalidInput("Duplicate order participant.")
+
+    @asynccontextmanager
+    async def _order_write(self) -> AsyncIterator[None]:
+        # A caller handling a failed aggregate write may still commit other changes.
+        await self._connection.execute("SAVEPOINT order_write")
+        try:
+            yield
+        except BaseException as error:
+            await self._connection.execute("ROLLBACK TO order_write")
+            await self._connection.execute("RELEASE order_write")
+            if isinstance(error, sqlite3.IntegrityError):
+                if error.sqlite_errorcode in (sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY, sqlite3.SQLITE_CONSTRAINT_UNIQUE):
+                    raise Conflict("Order conflicts with existing data.") from error
+                raise InvalidInput("Order contains invalid values or references.") from error
+            raise
+        else:
+            await self._connection.execute("RELEASE order_write")
+
+    async def _save_order_children(self, order: OrderDTO) -> None:
+        scope = (str(self._business_id), str(order.id))
+        await self._connection.executemany(
+            """
+            INSERT INTO participants (business_id, order_id, telegram_user_id, display_name, status)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (business_id, order_id, telegram_user_id) DO UPDATE SET
+                display_name = excluded.display_name, status = excluded.status
+            """,
+            ((*scope, member.user_id, member.display_name, member.status) for member in order.participants),
+        )
+        await self._connection.executemany(
+            """
+            INSERT INTO order_items
+                (business_id, order_id, id, catalog_item_id, beneficiary_id, name_snapshot,
+                 unit_price_minor, currency, quantity, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (business_id, order_id, id) DO UPDATE SET
+                catalog_item_id = excluded.catalog_item_id,
+                beneficiary_id = excluded.beneficiary_id,
+                name_snapshot = excluded.name_snapshot,
+                unit_price_minor = excluded.unit_price_minor,
+                currency = excluded.currency,
+                quantity = excluded.quantity,
+                notes = excluded.notes
+            """,
+            (
+                (
+                    *scope, str(item.id), str(item.catalog_item_id), item.beneficiary_id, item.name_snapshot,
+                    item.unit_price_snapshot.amount_minor, item.unit_price_snapshot.currency,
+                    item.quantity, item.notes,
+                )
+                for item in order.items
+            ),
+        )
+
+        stored_items = await self._connection.execute_fetchall(
+            "SELECT id FROM order_items WHERE business_id = ? AND order_id = ?", scope
+        )
+        current_item_ids = {str(item.id) for item in order.items}
+        await self._connection.executemany(
+            "DELETE FROM order_items WHERE business_id = ? AND order_id = ? AND id = ?",
+            ((*scope, row["id"]) for row in stored_items if row["id"] not in current_item_ids),
+        )
+        stored_members = await self._connection.execute_fetchall(
+            "SELECT telegram_user_id FROM participants WHERE business_id = ? AND order_id = ?", scope
+        )
+        current_member_ids = {participant.user_id for participant in order.participants}
+        await self._connection.executemany(
+            "DELETE FROM participants WHERE business_id = ? AND order_id = ? AND telegram_user_id = ?",
+            ((*scope, row[0]) for row in stored_members if row[0] not in current_member_ids),
+        )
