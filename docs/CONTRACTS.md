@@ -1,6 +1,6 @@
 # Контракты приложения
 
-В T01 согласованы типы и интерфейсы для T02–T10. Реализованы репозиторий SQLite, сервис каталога и сервис заказов. Все сигнатуры используют Python 3.11. Параметры после `*` передаются по имени, методы с I/O асинхронны. Обозначение `UUID` относится к внутренним ID, а `int` в полях Telegram — к идентификаторам платформы. Время хранится в UTC.
+В T01 согласованы типы и интерфейсы для T02–T10. Реализованы репозиторий SQLite, каталог, сервис заказов и тестовые платежи. Все сигнатуры используют Python 3.11. Параметры после `*` передаются по имени, методы с I/O асинхронны. Обозначение `UUID` относится к внутренним ID, а `int` в полях Telegram — к идентификаторам платформы. Время хранится в UTC.
 
 ## Контекст и ошибки — `app/contracts.py`
 
@@ -107,7 +107,9 @@ async def extract(text: str, *, locale: str) -> IntentResult: ...
 # Сервис
 async def issue_invoice(ctx: TenantContext, order_id: UUID, allocation_ids: tuple[UUID, ...],
                         *, expected_version: int, key: RequestKey) -> PaymentDTO: ...
+async def get_payment(ctx: TenantContext, payment_id: UUID) -> PaymentDTO: ...
 async def refresh_payment(ctx: TenantContext, payment_id: UUID) -> PaymentDTO: ...
+# Возвраты ниже запланированы на T09.
 async def request_refund(ctx: TenantContext, payment_id: UUID, splits: tuple[RefundSplit, ...],
                          *, reason: str, key: RequestKey) -> RefundDTO: ...
 async def approve_refund(ctx: TenantContext, refund_id: UUID, *, key: RequestKey) -> RefundDTO: ...
@@ -127,7 +129,7 @@ async def reconcile(operation: FinancialOperation,
 | --- | --- |
 | `CreatePaymentRequest` | `merchant_reference: UUID`, `amount: Money`, `description: str`, `lines: tuple[ReceiptLine, ...]`, `expires_at: datetime\|None` |
 | `ReceiptLine` | `name: str`, `unit_price: Money`, `quantity: int` |
-| `ProviderPayment` | `provider_payment_id: str`, `amount: Money`, `status: PaymentStatus`, `confirmation_url: str\|None`, `expires_at: datetime\|None` |
+| `ProviderPayment` | `provider_payment_id: str`, `merchant_reference: UUID`, `amount: Money`, `status: PaymentStatus`, `confirmation_url: str\|None`, `expires_at: datetime\|None` |
 | `CreateRefundRequest` | `merchant_reference: UUID`, `provider_payment_id: str`, `amount: Money`, `reason: str` |
 | `ProviderRefund` | `provider_refund_id: str`, `provider_payment_id: str`, `amount: Money`, `status: RefundStatus` |
 | `PaymentDTO` | `id: UUID`, `order_id: UUID`, `payer_id: int`, `allocation_ids: tuple[UUID, ...]`, `mode: Literal["mock", "mcp"]`, `status: PaymentStatus`, `amount: Money`, `provider_payment_id: str\|None`, `confirmation_url: str\|None`, `expires_at: datetime\|None` |
@@ -139,6 +141,14 @@ async def reconcile(operation: FinancialOperation,
 - Платёж: `creating → pending → succeeded\|canceled\|expired`, возможен сразу конечный ответ провайдера. `succeeded → partially_refunded → refunded` или сразу `refunded`. Возврат: `awaiting_approval → submitting → pending → succeeded\|failed`, возможен терминальный результат сразу после отправки. Отказ до вызова или окончательная ошибка провайдера освобождают резерв. Неопределённый ответ переводит попытку в `unknown` и сохраняет резерв до сверки.
 - `PaymentCapability` и `FinancialOperation` — перечисления операций. Первая отражает поддерживаемые `create_payment`, `get_payment`, `refund`, `get_refund`, `reconcile_payment`, `reconcile_refund`, вторая — изменяющие `create_payment` и `refund`. Реальный MCP-адаптер сверяет их с `list_tools` и `inputSchema`. Если сверка недоступна, возвращается `Unresolved`. Если обязательные для запроса поля невозможно выразить в схеме, возвращается `ProviderUnavailable`.
 - Mock использует предсказуемые локальные идентификаторы и отдельный набор статусов/ссылок с явным признаком тестового режима. Успех, ожидание и отказ задаются в тесте. Проверки T05/T09/T10 включают повторы, неизвестный результат, частичный возврат, гонки за остаток, отсутствующий MCP tool и несовпадающую сумму ответа.
+
+В T05:
+
+- `PaymentService(repository, provider, *, timeout=10)` использует переданный адаптер и сохраняет пару `mode` / `connection_ref` вместе со счётом. Mock-ссылки имеют вид `https://payments.invalid/mock/…`. Реестр mock существует в памяти экземпляра провайдера. Отсутствие записи после перезапуска даёт `Unresolved`.
+- `issue_invoice` проверяет версию для нового счёта. Выбранные allocations должны принадлежать заказу и быть назначены вызывающему плательщику. Сервис сверяет цены и количества из сохранённых снимков. Нулевые суммы обходятся без счёта. Повтор с прежним ключом возвращает текущий статус старого счёта. Новый ключ с точно таким же набором занятых allocations возвращает тот же действующий счёт, а частичное пересечение даёт `Conflict`.
+- Только плательщик получает ссылку. Менеджер или владелец видит статус счёта в его чате, включая возможность сверки. Отправка `prepared`-операции требует полномочий плательщика.
+- При подтверждённом отказе или истечении резерв освобождается. Повторное выставление создаёт новую запись с новым ключом, сохраняя исходную сумму и историю. Таймаут, несовпадение ID/суммы/валюты и сбой записи после ответа сохраняют резерв до сверки. `DefinitelyAbsent` означает, что операция уже не сможет появиться под этим ключом.
+- Переходы платежа и производные статусы заказа и участников фиксируются одной транзакцией. Повторный или запоздалый статус ожидания сохраняет уже полученный конечный результат.
 
 ## Идемпотентность и сверка
 

@@ -5,12 +5,13 @@ from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 from app.contracts import (
-    Conflict, Forbidden, InvalidInput, InvalidTransition, JsonValue, NotFound, RequestKey, TenantContext,
+    Conflict, InvalidInput, InvalidTransition, JsonValue, RequestKey, TenantContext,
 )
 from app.db.models import (
     AllocationDTO, Money, OrderDTO, OrderEvent, OrderItemDTO, OrderStatus, ParticipantDTO, ParticipantStatus, Role,
 )
 from app.db.repository import Repository, UnitOfWork
+from app.orders.access import get_chat_order, require_chat_member
 from app.orders.commands import OrderEdit
 from app.orders.editing import apply_edit
 from app.orders.pricing import allocate_order
@@ -39,22 +40,6 @@ def _order_from_json(data: str) -> OrderDTO:
             for participant in snapshot["participants"]
         ),
     )
-
-
-async def _authorize(transaction: UnitOfWork, ctx: TenantContext, *, manager: bool = False) -> Role:
-    if not await transaction.has_active_chat(ctx.chat_id):
-        raise NotFound("Active business chat not found.")
-    role = await transaction.get_role(ctx.actor_id)
-    if role is None or (manager and role == Role.PARTICIPANT):
-        raise Forbidden("The actor lacks permission to access this order operation.")
-    return role
-
-
-async def _get_in_chat(transaction: UnitOfWork, ctx: TenantContext, order_id: UUID) -> OrderDTO:
-    order = await transaction.get_order(order_id)
-    if order.chat_id != ctx.chat_id:
-        raise NotFound("Order not found in this chat.")
-    return order
 
 
 async def _replay(
@@ -104,7 +89,7 @@ class OrderService:
         operation = "order.create"
         request = json.dumps({"chat_id": ctx.chat_id})
         async with self._repository.transaction(ctx.business_id) as transaction:
-            await _authorize(transaction, ctx)
+            await require_chat_member(transaction, ctx)
             cached = await _replay(transaction, ctx, operation, key, request)
             if cached is not None:
                 return cached
@@ -118,19 +103,19 @@ class OrderService:
 
     async def get(self, ctx: TenantContext, order_id: UUID) -> OrderDTO:
         async with self._repository.transaction(ctx.business_id, write=False) as transaction:
-            await _authorize(transaction, ctx)
-            return await _get_in_chat(transaction, ctx, order_id)
+            await require_chat_member(transaction, ctx)
+            return await get_chat_order(transaction, ctx, order_id)
 
     async def history(self, ctx: TenantContext, order_id: UUID) -> tuple[OrderEvent, ...]:
         async with self._repository.transaction(ctx.business_id, write=False) as transaction:
-            await _authorize(transaction, ctx)
-            await _get_in_chat(transaction, ctx, order_id)
+            await require_chat_member(transaction, ctx)
+            await get_chat_order(transaction, ctx, order_id)
             return await transaction.get_order_events(order_id)
 
     async def allocations(self, ctx: TenantContext, order_id: UUID) -> tuple[AllocationDTO, ...]:
         async with self._repository.transaction(ctx.business_id, write=False) as transaction:
-            await _authorize(transaction, ctx)
-            await _get_in_chat(transaction, ctx, order_id)
+            await require_chat_member(transaction, ctx)
+            await get_chat_order(transaction, ctx, order_id)
             return await transaction.get_allocations(order_id)
 
     async def edit(
@@ -214,8 +199,8 @@ class OrderService:
             default=str, sort_keys=True,
         )
         async with self._repository.transaction(ctx.business_id) as transaction:
-            role = await _authorize(transaction, ctx, manager=manager)
-            current = await _get_in_chat(transaction, ctx, order_id)
+            role = await require_chat_member(transaction, ctx, manager=manager)
+            current = await get_chat_order(transaction, ctx, order_id)
             cached = await _replay(transaction, ctx, operation, key, request)
             if cached is not None:
                 return cached
